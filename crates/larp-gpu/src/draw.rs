@@ -24,7 +24,10 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::shadow::joined;
 use crate::tablefill::Described;
+
+mod water_resolve;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
@@ -2597,19 +2600,6 @@ impl<T> Picks<T> {
             _ => None,
         }
     }
-}
-
-/// `ranges` in order, those that meet joined.
-fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
-        }
-    }
-    out
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -7929,7 +7919,8 @@ impl State {
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
-    /// records `stride` bytes apart at title address `arguments`, and the
+    /// records `stride` bytes apart at title address `arguments` (offset
+    /// and size of its title buffer given in `argument_buffer`), and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
@@ -7938,6 +7929,7 @@ impl State {
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
+        argument_buffer: (u64, u64),
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
@@ -8017,12 +8009,18 @@ impl State {
             },
             None => None,
         };
+        let single_dispatch = kind == DISPATCH && max == 1 && count.is_none();
+        let arguments = if single_dispatch && stride == 12 && argument_buffer.0 == water_resolve::HALF_RECORD {
+            water_resolve::full_record(self, p, arguments, argument_buffer.1, args.span()).unwrap_or(arguments)
+        } else {
+            arguments
+        };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
+        let based = if single_dispatch {
             p.group_base
         } else {
             None
