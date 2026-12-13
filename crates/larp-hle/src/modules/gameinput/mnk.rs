@@ -4524,9 +4524,12 @@ mod tests {
 
     #[test]
     fn title_idle_follows_pause_and_focus_into_frame_generation() {
+        // The flag type `sample` feeds, but the test's own instance: other
+        // tests cannot change it between this poll's store and load.
+        let flag = larp_gpu::dlssfg::IdleFlag::new();
         let poll = |in_front, ui| {
-            larp_gpu::dlssfg::set_title_idle(title_idle(in_front, ui));
-            larp_gpu::dlssfg::title_idle()
+            flag.set(title_idle(in_front, ui));
+            flag.get()
         };
         // Playing in front: not idle.
         assert!(!poll(true, UiMode::None));
