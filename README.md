@@ -15,7 +15,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 ## Requirements
 
 - **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
-- On supported Radeon RX 6000 and 7000 cards, the launcher and game enable the car glass shader by default. If the driver crashes while preparing this shader, set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher. The shader stays off by default on RX 9000 and unrecognized Radeon devices.
+- VODKA skips the car glass shader on Radeon RX 6000 devices with PCI IDs `73BF` or `73EF`, RX 9000 and unrecognized Radeon devices. Some drivers crash or stall on the last three pipelines. Other supported RX 6000 and RX 7000 cards keep the shader enabled. Car glass may look dark or flicker when skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to skip it, or `1` to test it on a different driver.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
 - On Windows, Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable. The downloader also offers DLSS, FidelityFX, Streamline, and SDL3 for the features you use.
@@ -35,6 +35,10 @@ With multiple controllers connected, Auto checks for duplicate input from remapp
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
 
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
+
+Open or close the **F10 settings menu** with **View + Menu** (**Create + Options** on PlayStation) or **LB + RB + View** on one controller. Use the D-pad or left stick to move, **A** to confirm, **B** to go back and **LB/RB** to switch tabs.
+
+For **controller-only gameplay**, set the environment variable `LARP_CONTROLS=pad` before starting the launcher or game. **F9** still cycles the performance overlay, and **F10** and keyboard navigation still work in settings. Remove the variable and restart to restore mouse and keyboard gameplay.
 
 ### GUI launcher
 
@@ -81,7 +85,7 @@ frame_generation = 2x
 reflex = on
 ```
 
-Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
+Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior. Frame generation stays inactive with TAAU because this path does not supply depth and motion vectors to the frame generator. Choose DLSS, FSR or XeSS as the upscaler to use frame generation.
 
 `upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
@@ -120,6 +124,8 @@ Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`
 VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boat/aircraft controls, surgical native RAGE actions (`H` headlights, `G` quick throw/detonate, `X` swap camera shoulder, `Ctrl` underwater dive, `RMB` drive-by aim without braking, scroll-wheel weapon switching, 0 ms minigame right-stick detection), PC keyboard key-cap / PlayStation button prompts, and a live in-game **`F10 → Controls`** editor (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later).
 
 Keep your current controller scheme. With the default keyboard bindings, use **Shift** to run, **Space** to jump or use the handbrake, **Ctrl** to crouch or lean, **N** for the horn, and **Enter** to confirm menus. For automatic repeated taps, assign **Shift** to **Auto-Sprint Key** and choose **Tap A** under **Sprint Mode**. To mute controller feedback, set **Vibration & Haptics Strength** to **0** in the game's controller settings.
+
+**Custom on-foot bindings** — By default, VODKA adapts on-foot button bindings and keyboard prompts to the game's controller layout. If you've already mapped the buttons yourself, turn off **Automatic controller layout** in **F10 → Controls** or in the launcher's **Settings → Keybinds**. You can also set `AutoPadLayout = 0` in `bindings.ini`. For example, `A = Space, Enter` then sends A on foot and in menus. Vehicle controls and physical controllers are unchanged. Set `AutoPadLayout = 1` to restore automatic mapping.
 
 **Partial trigger pressure** — For a minigame that needs a steady trigger, hold **U** for LT or **O** for RT. Each starts at 50%. For a single-trigger prompt, a vehicle interaction, or a minigame that doesn't detect these keys, hold **Alt** as well (the default **RightStickMouse** modifier).
 
@@ -200,15 +206,25 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
-## Diagnosing long frames
+The offline preparer accepts `--jobs 8` to request eight workers. For pipeline compilation when starting the game, set `LARP_PIPELINE_WORKERS` before opening the launcher. **Rendering threads** controls a different pool.
+
+If the in-game compilation bar shows **Low memory**, VODKA has temporarily limited new work. Check `avail_commit_mb` and `avail_phys_mb` in `launcher.log`. If either falls below 2 GiB the limit is two workers, or one below 1 GiB. Normal bulk compilation resumes once both reach 3 GiB. Close memory-heavy apps and check the pagefile in **PC Setup** if commit is low. Increasing the requested worker count cannot override this protection.
+
+## Diagnosing graphics issues and long frames
+
+If black squares appear around local lights at night, try **Settings → Advanced → Experimental graphics** before launching. Set **Ray-traced local shadows** to **Low** and **Ray-traced sun shadows** to **Medium**. Compare the same scene after restarting. This cleared the blocks in [an RTX 5080 test on v0.7.0](https://github.com/skuza-oss/vodka/issues/1183#issuecomment-7662184148) and [an RTX 4060 test on v0.6.1](https://github.com/skuza-oss/vodka/issues/740#issuecomment-7647159303). Restore your previous settings if it makes no difference.
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
+
+To change the FPS limit in F10, use **Picture → Frame-rate cap** (`frame_rate`). **Untested → Desired frame rate** (`desired_fps`) is a separate game setting. If controls stop responding after a change, include the `settings menu:` lines from `launcher.log` in your report. They show whether the menu closed and released input.
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
+
+When textures lose detail, look for `streaming pressure`. On that line, `pool_mb` and `budget_mb` describe the game's texture pool. If GPU figures are available, compare `card_mb` with `card_target_mb` and `card_budget_mb`. The target leaves headroom, so `card_over=true` can appear before GPU memory reaches its budget. A separate `card_system_budget_mb` appears when a launch setting lowers the effective budget. All these values are in MiB.
 
 Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
 
@@ -219,6 +235,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
+| `LARP_PIPELINE_WORKERS=8` | Request eight pipeline workers at startup and in play. Leave unset for automatic sizing. Memory limits still apply. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |

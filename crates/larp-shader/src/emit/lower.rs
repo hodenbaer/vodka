@@ -347,6 +347,23 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// The four channels of one console position export in the DXIL distance signature.
+fn distance_channels(outputs: &[SigElement], position: u8) -> Result<[Option<(usize, u8)>; 4], Why> {
+    let mut distances = Vec::new();
+    for (id, output) in outputs.iter().enumerate() {
+        match output.kind {
+            4 | 5 => return Err("render-target or viewport index exports"),
+            6 | 7 => distances.push(id),
+            _ => {}
+        }
+    }
+    distances.sort_by_key(|&id| (outputs[id].kind, outputs[id].index));
+    let mut channels = distances.iter()
+        .flat_map(|&id| (0..outputs[id].cols).map(move |col| (id, col)))
+        .skip(usize::from(position - 1) * 4);
+    Ok(std::array::from_fn(|_| channels.next()))
+}
+
 /// DXIL signature element for each hardware color export. The full-width
 /// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
 /// Decide for the whole program: a compact slot can itself be a valid row.
@@ -2988,10 +3005,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::with_translation_setting(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -3005,10 +3019,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::with_translation_setting(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -3019,10 +3030,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -3031,10 +3039,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::with_translation_setting(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -3054,10 +3059,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3074,10 +3076,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::with_translation_setting(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -3113,10 +3112,7 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    crate::with_translation_setting(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3125,10 +3121,26 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::with_translation_setting(&LANE_PAIRS, true, f)
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn a_panicking_translation_restores_the_workers_modes() {
+    let modes = || {
+        [QUAD_MASK.get(), LANE_PAIRS.get(), LOCAL_WAVES.get(), LOCAL_ANY.get(), IDLE_LDS_READS.get()]
+    };
+    assert_eq!(modes(), [false; 5]);
+    with_idle_lds_reads(true, || {
+        let failed = std::panic::catch_unwind(|| {
+            with_idle_lds_reads(false, || {
+                with_quad_mask(|| with_lane_pairs(|| with_local_waves_any(|| panic!("failed translation"))))
+            });
+        });
+        assert!(failed.is_err());
+        assert_eq!(modes(), [false, false, false, false, true]);
+    });
+    assert_eq!(modes(), [false; 5]);
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -15416,6 +15428,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut distances = None;
         for ch in 0..4u8 {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
@@ -15454,21 +15467,8 @@ impl<'a> Lower<'a> {
                     // shortcut: without the misc vector (point size, render
                     // target or viewport index) pos1 and pos2 carry the clip
                     // then cull distances, in semantic order.
-                    if outputs.iter().any(|o| matches!(o.kind, 4 | 5)) {
-                        return Err("render-target or viewport index exports");
-                    }
-                    let mut dists: Vec<usize> = (0..outputs.len())
-                        .filter(|&i| matches!(outputs[i].kind, 6 | 7))
-                        .collect();
-                    dists.sort_by_key(|&i| (outputs[i].kind, outputs[i].index));
-                    let flat: Vec<(usize, u8)> = dists
-                        .iter()
-                        .flat_map(|&i| (0..outputs[i].cols).map(move |c| (i, c)))
-                        .collect();
-                    // Channels past the distances the signature declares are
-                    // ones the clipper does not enable (`PA_CL_VS_OUT_CNTL`).
-                    let k = usize::from(n - 1) * 4 + usize::from(ch);
-                    flat.get(k).copied()
+                    let channels = distances.get_or_insert_with(|| distance_channels(outputs, n));
+                    (*channels)?[usize::from(ch)]
                 }
                 Target::Position(_) => return Err("clip, cull or point-size exports"),
                 Target::Primitive => return Err("a primitive export"),
@@ -16540,6 +16540,19 @@ mod rcp_tests {
 #[cfg(test)]
 mod color_output_tests {
     use super::*;
+
+    #[test]
+    fn distance_channels_follow_semantic_order_across_position_exports() {
+        let element = |kind, index, cols| SigElement {
+            name: String::new(), index, kind, comp: 9, interp: 0,
+            row: None, col: 0, cols, usage: 0, half: false,
+        };
+        let mut outputs = vec![element(7, 0, 3), element(6, 1, 2), element(3, 0, 4), element(6, 0, 1)];
+        assert_eq!(distance_channels(&outputs, 1).unwrap(), [Some((3, 0)), Some((1, 0)), Some((1, 1)), Some((0, 0))]);
+        assert_eq!(distance_channels(&outputs, 2).unwrap(), [Some((0, 1)), Some((0, 2)), None, None]);
+        outputs.push(element(5, 0, 1));
+        assert!(distance_channels(&outputs, 1).is_err());
+    }
 
     fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
         let stage = StageIo::Ps {
