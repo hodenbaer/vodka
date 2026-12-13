@@ -380,6 +380,19 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+// On a pressure change, report the same card sample that triggered it.
+// The periodic summary can predate a streaming burst by 900 frames (#1203).
+// Missing DXGI figures are absent from the log, distinct from a measured zero.
+fn pressure_card_mb(card: Option<Figures>) -> [Option<u64>; 4] {
+    let Some(f) = card else { return [None; 4] };
+    [
+        Some(f.used >> 20),
+        Some(f.budget >> 20),
+        Some(f.target() >> 20),
+        (f.system != f.budget).then_some(f.system >> 20),
+    ]
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -394,19 +407,25 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        let [card_mb, card_budget_mb, card_target_mb, card_system_budget_mb] = pressure_card_mb(card);
         tracing::info!(
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
             card_over,
+            card_mb,
+            card_budget_mb,
+            card_target_mb,
+            card_system_budget_mb,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -551,6 +570,23 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
+/// Skip the texture heap check with `None`. Otherwise report whether the card
+/// is over target, the only case where a smaller fraction of free space
+/// justifies moving textures.
+pub(crate) fn compaction_pressure(always: bool) -> Option<bool> {
+    compaction_pressure_for(figures(), always, upscaler_on())
+}
+
+fn compaction_pressure_for(figures: Option<Figures>, always: bool, upscaler: bool) -> Option<bool> {
+    let Some(f) = figures else { return always.then_some(false) };
+    let target = f.target();
+    // On a tight budget, copies can already spill to PC memory well before
+    // the card gets near its target (#1008). Use this frame's budget, which
+    // can fall during a drive. Larger budgets keep the old gate on GPU copies.
+    let past_cap = f.budget < SHARE_UNDER && f.used > placement_cap(f.budget, upscaler);
+    (always || past_cap || f.used > target.saturating_sub(256 << 20)).then_some(f.used > target)
+}
+
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
@@ -685,6 +721,20 @@ mod tests {
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 
     #[test]
+    fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
+        // The title pool's 3977 MiB in #1203 is not the card's budget.
+        // Use can cross the target between summaries without filling the card.
+        let f = Figures { budget: 5701 << 20, system: 5701 << 20, used: 5550 << 20 };
+        assert!(f.used > f.target() && f.used < f.budget);
+        assert_eq!(pressure_card_mb(Some(f)), [Some(5550), Some(5701), Some(5522), None]);
+        let capped = Figures { budget: 4096 << 20, used: 0, ..f };
+        assert_eq!(pressure_card_mb(Some(capped)), [Some(0), Some(4096), Some(3936), Some(5701)]);
+        let zero = Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
+        assert_eq!(pressure_card_mb(None), [None; 4]);
+    }
+
+    #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
@@ -712,6 +762,51 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn compaction_checks_fragmentation_past_the_active_copy_cap_on_tight_budgets() {
+        let card = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        let scan = |used, upscaler| compaction_pressure_for(Some(Figures { used, ..card }), false, upscaler);
+        for upscaler in [false, true] {
+            let cap = placement_cap(card.budget, upscaler);
+            assert_eq!(scan(cap, upscaler), None);
+            assert_eq!(scan(cap + 1, upscaler), Some(false));
+        }
+        let reserved = placement_cap(card.budget, true) + 1;
+        assert_eq!(scan(reserved, false), None);
+        assert_eq!(scan(reserved, true), Some(false));
+
+        // #1008 reported 6365 MiB used with 539 MiB free in 1696 MiB of
+        // pooled heaps. This missed the previous near-target check.
+        let used = 6365 << 20;
+        assert!(used < card.target() - (256 << 20));
+        let over = scan(used, false).unwrap();
+        assert!(!over);
+        let wanted = |free: u64| crate::texheap::compaction_wanted(1696 << 20, (1696 << 20) - free, 32 << 20, over);
+        assert!(wanted(539 << 20));
+        assert!(!wanted(400 << 20), "under a quarter free and still below target");
+        assert_eq!(scan(card.target(), false), Some(false));
+        assert_eq!(scan(card.target() + 1, false), Some(true));
+    }
+
+    #[test]
+    fn compaction_keeps_the_near_target_gate_and_explicit_override() {
+        assert_eq!(compaction_pressure_for(None, false, false), None);
+        assert_eq!(compaction_pressure_for(None, true, false), Some(false));
+        for budget in [2 * GIB, SHARE_UNDER, 16 * GIB] {
+            let card = Figures { budget, system: 16 * GIB, used: 0 };
+            let near = card.target() - (256 << 20);
+            let scan = |used, always| compaction_pressure_for(Some(Figures { used, ..card }), always, false);
+            assert_eq!(scan(near, false), None);
+            assert_eq!(scan(near + 1, false), Some(false));
+            assert_eq!(scan(0, true), Some(false));
+            assert_eq!(scan(card.target() + 1, true), Some(true));
+        }
+        let card = Figures { budget: SHARE_UNDER, system: 16 * GIB, used: 9 * GIB };
+        assert_eq!(compaction_pressure_for(Some(card), false, true), None);
+        let reduced = Figures { budget: SHARE_UNDER - 1, ..card };
+        assert_eq!(compaction_pressure_for(Some(reduced), false, true), Some(false));
     }
 
     // LarpCity PR #5691: the streaming pressure.

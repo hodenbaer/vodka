@@ -271,6 +271,7 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    raytracing_tier: OnceLock<D3D12_RAYTRACING_TIER>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2189,6 +2190,13 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if std::env::var("LARP_SHADOW_LANE_PAIRS").is_ok_and(|v| v.trim() == "1") {
+                let enabled = larp_shader::emit::enable_shadow_lane_pairs(
+                    on_wine(), o1.WaveOps.as_bool(), o1.WaveLaneCountMin,
+                    |hash, paired| tracing::info!(hash = format_args!("{hash:016x}"), paired, "tiled cascade shadow translation"),
+                );
+                tracing::info!(enabled, "LARP_SHADOW_LANE_PAIRS: trial requires native NVIDIA with fixed Wave32");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2269,6 +2277,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            raytracing_tier: OnceLock::new(),
         })
     }
 }
@@ -7380,6 +7389,24 @@ impl Drop for CutExecuted {
 }
 
 impl Host {
+    /// Share a successful OPTIONS5 query between pipeline preparation and
+    /// ray tracing setup. A failed query leaves the driver free to retry.
+    pub(crate) fn raytracing_tier(&self) -> Option<D3D12_RAYTRACING_TIER> {
+        if let Some(&tier) = self.raytracing_tier.get() {
+            return Some(tier);
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query into a structure of the specified size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }.ok()?;
+        Some(*self.raytracing_tier.get_or_init(|| options.RaytracingTier))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -13072,8 +13099,13 @@ impl HostList {
 
     /// For `crate::copyback`: the textures the list moved into a write
     /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// Borrow the recorded writes so probing them takes no extra texture
+    /// references. The visitor must not call back into the list.
+    pub(crate) fn with_texture_writes<R>(
+        &self,
+        visit: impl FnOnce(&FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>) -> R,
+    ) -> R {
+        visit(&self.deferred().wrote)
     }
 
     /// Opens the fallback when the final fence group has no open title list.
@@ -14762,6 +14794,8 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     copy: HostList,
+    /// Only returned here after a synchronous frame copy and CPU read.
+    capture_buffer: Option<ID3D12Resource>,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
@@ -15414,7 +15448,9 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        // Keep the usual HUD planes inline and pass the same slice to frame
+        // generation and to the direct compositing path, in presentation order.
+        let over: smallvec::SmallVec<[crate::dlssfg::Over<'_>; 4]> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -15426,7 +15462,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
@@ -15437,7 +15473,11 @@ impl Host {
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?size,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                    over = ?over.iter().map(|plane| {
+                        // SAFETY: the presented planes stay live through this call.
+                        let d = unsafe { plane.0.texture.GetDesc() };
+                        (d.Width, d.Height)
+                    }).collect::<Vec<_>>(),
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -15485,6 +15525,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.capture_buffer = None;
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
                         Ordering::AcqRel,
@@ -15516,11 +15557,12 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // Decide once. A capture must never use an asynchronous present slot.
+        let save_frame = crate::capture::wanted(frame);
+        let read_now = save_frame || crate::capture::listed(frame);
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &over, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15615,14 +15657,15 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = save_frame
                 .then(|| {
-                    if drawn && !crate::capture::scene_only() {
+                    let source = if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
+                        &back
                     } else {
-                        crate::capture::read_back(&self.device, list, texture)
-                    }
+                        texture
+                    };
+                    crate::capture::read_frame(&self.device, list, source, p.capture_buffer.take())
                 })
                 .flatten();
             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
@@ -15665,7 +15708,9 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
+                debug_assert!(slot.is_none());
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+                p.capture_buffer = Some(buffer);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -15830,6 +15875,7 @@ impl Host {
                 height,
                 format,
                 copy,
+                capture_buffer: None,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
