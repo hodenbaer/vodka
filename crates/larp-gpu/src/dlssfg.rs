@@ -1970,13 +1970,8 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count, false);
         false
     };
-    if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
-    }
-    if TITLE_IDLE.load(Relaxed) {
-        // Paused or switched away: Streamline's pacing can stop finishing
-        // the card's work there (#846), so nothing is generated.
-        return off(&mut earlier, &STEPPED_ASIDE, "paused");
+    if let Some(reason) = stand_aside_reason(plain, title_idle()) {
+        return off(&mut earlier, &STEPPED_ASIDE, reason);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -2420,6 +2415,33 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// The title is on its pause menu or its window is not in front: frame
+/// generation stands aside until play resumes (set by the input layer).
+static TITLE_IDLE: AtomicBool = AtomicBool::new(false);
+
+/// Set by the input layer each poll: paused, in a menu, or unfocused.
+pub fn set_title_idle(idle: bool) {
+    TITLE_IDLE.store(idle, Relaxed);
+}
+
+/// Whether the input layer last saw the title paused or unfocused.
+pub fn title_idle() -> bool {
+    TITLE_IDLE.load(Relaxed)
+}
+
+/// Why a Streamline frame stands aside before its inputs are read, if it
+/// does. Paused or switched away, Streamline's pacing can stop finishing the
+/// card's work (#846), so nothing is generated until play resumes.
+fn stand_aside_reason(plain: bool, idle: bool) -> Option<&'static str> {
+    if plain {
+        Some("plain")
+    } else if idle {
+        Some("paused")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
@@ -2665,13 +2687,26 @@ mod tests {
         // one finite plane and a NaN into two apparent matches.
         assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
     }
-}
 
-/// The title is on its pause menu or its window is not in front: frame
-/// generation stands aside until play resumes (set by the input layer).
-static TITLE_IDLE: AtomicBool = AtomicBool::new(false);
-
-/// Set by the input layer each poll: paused, in a menu, or unfocused.
-pub fn set_title_idle(idle: bool) {
-    TITLE_IDLE.store(idle, Relaxed);
+    #[test]
+    fn frame_generation_stands_aside_while_idle_and_resumes_after() {
+        use super::{set_title_idle, stand_aside_reason, title_idle};
+        // In play: frames are generated.
+        set_title_idle(false);
+        assert_eq!(stand_aside_reason(false, title_idle()), None);
+        // Paused or unfocused: every frame stands aside, which sends
+        // `dlssg(false, ..)` through `off`.
+        set_title_idle(true);
+        assert!(title_idle());
+        assert_eq!(stand_aside_reason(false, title_idle()), Some("paused"));
+        // Still idle on the next frames: it stays aside.
+        assert_eq!(stand_aside_reason(false, title_idle()), Some("paused"));
+        // Back in play or in front: generated again.
+        set_title_idle(false);
+        assert!(!title_idle());
+        assert_eq!(stand_aside_reason(false, title_idle()), None);
+        // A plain frame keeps its own reason whatever the title does.
+        assert_eq!(stand_aside_reason(true, true), Some("plain"));
+        assert_eq!(stand_aside_reason(true, false), Some("plain"));
+    }
 }
