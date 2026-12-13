@@ -47,9 +47,11 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   mipBias: number | null
+  anisotropy: 'default' | '2' | '4' | '8' | '16'
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
+  shaderWorkers: number | null
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
@@ -60,6 +62,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  waterResolve: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
@@ -140,7 +143,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'gameImage' | null
 }
 
 export interface LogLine {
@@ -194,6 +197,7 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
