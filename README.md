@@ -15,7 +15,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 ## Requirements
 
 - **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
-- On supported Radeon RX 6000 and 7000 cards, the launcher and game enable the car glass shader by default. If the driver crashes while preparing this shader, set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher. The shader stays off by default on RX 9000 and unrecognized Radeon devices.
+- VODKA enables the car glass prepass by default on recognized Radeon RX 7000 devices. It skips the pass on RX 6000, RX 9000 and unrecognized Radeon devices because some drivers crash or stall during pipeline preparation. Skipping it can make glass look dark or flicker. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to skip it, or `1` to test it on a different driver.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
 - On Windows, Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable. The downloader also offers DLSS, FidelityFX, Streamline, and SDL3 for the features you use.
@@ -35,6 +35,10 @@ With multiple controllers connected, Auto checks for duplicate input from remapp
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
 
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
+
+Open or close the **F10 settings menu** with **View + Menu** (**Create + Options** on PlayStation) or **LB + RB + View** on one controller. Use the D-pad or left stick to move, **A** to confirm, **B** to go back and **LB/RB** to switch tabs.
+
+For **controller-only gameplay**, set the environment variable `LARP_CONTROLS=pad` before starting the launcher or game. **F9** still cycles the performance overlay, and **F10** and keyboard navigation still work in settings. Remove the variable and restart to restore mouse and keyboard gameplay.
 
 ### GUI launcher
 
@@ -81,13 +85,17 @@ frame_generation = 2x
 reflex = on
 ```
 
-Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
+Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior. Frame generation stays inactive with TAAU because this path does not supply depth and motion vectors to the frame generator. Choose DLSS, FSR or XeSS as the upscaler to use frame generation.
 
 `upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
 For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.
 
 On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
+
+In F10, **Picture → Frame-rate cap** (`frame_rate`) limits rendered frames before frame generation. F9 shows the rendered rate first and the estimated output rate in parentheses when frame generation is active. At 2×, 30 rendered FPS gives about 60 output FPS and 60 gives about 120. For an unexpected reading, include the F9 figures and, for DLSS, the `presented_each` value from the `DLSS frame generation: running` line in `launcher.log`.
+
+**Untested → Desired frame rate** (`desired_fps`) is a separate game setting.
 
 Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
 
@@ -121,6 +129,8 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 
 Keep your current controller scheme. With the default keyboard bindings, use **Shift** to run, **Space** to jump or use the handbrake, **Ctrl** to crouch or lean, **N** for the horn, and **Enter** to confirm menus. For automatic repeated taps, assign **Shift** to **Auto-Sprint Key** and choose **Tap A** under **Sprint Mode**. To mute controller feedback, set **Vibration & Haptics Strength** to **0** in the game's controller settings.
 
+**Custom on-foot bindings** — By default, VODKA adapts on-foot button bindings and keyboard prompts to the game's controller layout. If you've already mapped the buttons yourself, turn off **Automatic controller layout** in **F10 → Controls** or in the launcher's **Settings → Keybinds**. You can also set `AutoPadLayout = 0` in `bindings.ini`. For example, `A = Space, Enter` then sends A on foot and in menus. Vehicle controls and physical controllers are unchanged. Set `AutoPadLayout = 1` to restore automatic mapping.
+
 **Partial trigger pressure** — For a minigame that needs a steady trigger, hold **U** for LT or **O** for RT. Each starts at 50%. For a single-trigger prompt, a vehicle interaction, or a minigame that doesn't detect these keys, hold **Alt** as well (the default **RightStickMouse** modifier).
 
 | Hold | Decrease | Increase |
@@ -133,6 +143,12 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 **Aircraft** — With keyboard driving enabled, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **Vehicles & Aircraft** to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
+
+### HDR UI brightness
+
+With HDR10 active, use **Settings → Graphics → HDR UI brightness** in the launcher or **F10 → Picture → HDR UI brightness** in game. The default is 150 nits. Try 203 if the UI looks dim. F10 applies the choice immediately to VODKA overlays and the separate SDR HUD plane. A HUD already drawn into the scene follows the game's exposure. SDR output and the HDR10 switch stay unchanged.
+
+The `[picture]` setting `hdr_paper_white = 203` selects the same preset. Use `default` to reset. The launch override `LARP_HDR_PAPER_WHITE` still takes precedence, accepts decimal values and clamps to 80–500 nits. The older `DARNER_HDR_PAPER_WHITE` works when the primary variable is absent.
 
 ### Post-Processing & Screen Effects
 
@@ -190,6 +206,12 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **152.5 to 78 lists/frame** and stripped >28,000 static DXIL instructions while keeping bit-exact unfused `SV_Position` invariance), `v0.3.0` adds Fat LTO + Prologue/City PGO (`x86-64-v3`), `RaytraceVBuffer` release-counter removal & `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` across 81 compute RT shaders, VRAM `LiveSlab` + `PREFER_FAST_TRACE` DXR acceleration, lock-free descriptor & region hot paths, 8 GB VRAM size-segregated heaps + `ownedslab` + `placeline`, split `sendprep` submissions, the complete **Gimzzy v3.0.0** audio-crackling and RAM/VRAM leak fix pack, and `larp-shader` exact mesh output counts & native f16/interp fixes. See the [changelog](CHANGELOG.md) for full details.
 
+### Ray-traced shadows at night
+
+If dark rectangles appear around lights at night, open **F10 → Untested** and set **Ray-traced local shadows** to **Low**. Compare the same scene with all other settings unchanged. [Issue #1431](https://github.com/skuza-oss/vodka/issues/1431) reports rectangles above Low on an RTX 5080 running v0.7.0.
+
+If the blocks persist, try **Settings → Advanced → Experimental graphics** in the launcher. Set **Ray-traced local shadows** to **Low** and **Ray-traced sun shadows** to **Medium**, then compare the scene after restarting. This combination cleared the blocks in [an RTX 5080 test on v0.7.0](https://github.com/skuza-oss/vodka/issues/1183#issuecomment-7662184148) and [an RTX 4060 test on v0.6.1](https://github.com/skuza-oss/vodka/issues/740#issuecomment-7647159303). Restore your previous settings if it makes no difference.
+
 ### Offline shader prewarming
 
 To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before launching (also integrated into the GUI launcher):
@@ -200,32 +222,77 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
+The offline preparer accepts `--jobs 8` to request eight workers. For pipeline compilation when starting the game, set `LARP_PIPELINE_WORKERS` before opening the launcher. **Rendering threads** controls a different pool.
+
+If the in-game compilation bar shows **Low memory**, VODKA has temporarily limited new work. Check `avail_commit_mb` and `avail_phys_mb` in `launcher.log`. If either falls below 2 GiB the limit is two workers, or one below 1 GiB. Normal bulk compilation resumes once both reach 3 GiB. Close memory-heavy apps and check the pagefile in **PC Setup** if commit is low. Increasing the requested worker count cannot override this protection.
+
 ## Diagnosing long frames
+
+For ray-tracing diagnostics, set `LARP_RT=off` before starting the launcher. It applies to shader preparation and play and can change lighting. Play uses hardware ray tracing by default.
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
+To change the FPS limit in F10, use **Picture → Frame-rate cap** (`frame_rate`). **Untested → Desired frame rate** (`desired_fps`) is a separate game setting. If controls stop responding after a change, include the `settings menu:` lines from `launcher.log` in your report. They show whether the menu closed and released input.
+
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
+
+Setting `LARP_WATER_RESOLVE=1` selects a second index, `warm-manifest-v1-water.bin`, beside the original `warm-manifest-v1.bin`. Switching between the two variants preserves each index. Both still check the build, driver and shader settings. If warm launches stay slow, compare the `pipeline warm manifest` and `pipeline blobs: startup cache results` lines. They distinguish missing, damaged and driver-rejected cache entries from successful loads. Entries skipped using the index are counted separately as `manifest_skipped`.
 
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
+If the game is on a hard drive and you have some free SSD space, leave the game folder in place. In **Settings → Game & Paths → Shader Cache Directory**, select a dedicated folder on the SSD. This also puts the decoded texture store in its `dstorage` subfolder. Command-line users can set `LARP_CACHE_DIR` to the same folder.
+
+Use **Settings → Advanced → DirectStorage Cache Cap** to limit new texture data on disk. The default is 256 GiB. Choose a cap that leaves room for shaders, pipelines and other files. Lowering it does not shrink existing files. **Texture cache** sets a separate limit in video memory.
+
+The first visit still reads the game archives. Drive the same route twice and compare the `hitch: frame interval` lines. Repeat visits can reuse decoded BCPack textures. A new cache folder starts cold, and a change to the BCPack decoder automatically rebuilds the texture store as you play.
+
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
+
+When textures lose detail, look for `streaming pressure`. On that line, `pool_mb` and `budget_mb` describe the game's texture pool. If GPU figures are available, compare `card_mb` with `card_target_mb` and `card_budget_mb`. The target leaves headroom, so `card_over=true` can appear before GPU memory reaches its budget. A separate `card_system_budget_mb` appears when a launch setting lowers the effective budget. All these values are in MiB.
+
+For recurring hitches, compare the `card memory summary` lines before and after the affected area. Over the interval, `min_headroom_mb` shows the smallest remaining GPU budget in whole MiB, rounded down. Negative means the budget was exceeded. Of `budget_samples` valid observations, `over_target_samples` exceeded the normal target and `at_budget_samples` reached or exceeded the effective budget. `window_refused` totals streaming pool refusals over the same period. Compare the timing with hitch warnings before attributing stalls to memory.
 
 Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
 
 | Variable | Effect |
 | --- | --- |
+| `LARP_STREAM_PRESSURE_MARGIN_PCT=5` | Experiment for sustained VRAM pressure. Allows streaming pressure to reach level 3 at 95% of the effective GPU budget or the normal target, whichever is lower, and level 4 at the budget. This can soften nearby textures. With texture detail one level down, level 3 also reduces the middle band. Compare `card_limit`, `margin_pct` and frame times over the same route. Whole percentages 1–99 are accepted. Unset or use `0` and restart to restore the default. |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_LOG_HITCH_DETAIL=1` | Add a `submission detail for long frame` line to each hitch report. The three parts of `prep_ms` cover initial uploads and write tracking (`prep_setup_ms`), list refreshes and snapshots (`prep_refresh_ms`), then remaining uploads and finalization (`prep_send_ms`). `submit_lock_ms` measures acquiring the submission lock. `async_submit_ms` covers CPU work after preparation through the asynchronous queue call. Samples can cross frame boundaries. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
+| `LARP_ALIAS_ISOLATE_R11=1` | Experimental, off by default. With alias sharing active, give 2D R11G11B10_FLOAT render targets with UAV access distinct ranges in the pool. Try the same shoreline and time of day with and without it for [#1471](https://github.com/skuza-oss/vodka/issues/1471). Compare the target count and total heap size in the log. This can increase VRAM use. Remove the variable and restart to revert. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_GUARD_RT_DISPATCH=1` | Off by default. Bound indirect work for selected lighting programs, including `7a071f906f98311b` in [#1462](https://github.com/skuza-oss/vodka/issues/1462). Compare the same scene with the variable unset. A guard log confirms recording only. The extra pass can cost GPU time or reduce lighting work. The types logged for a dropped signature do not contain live group counts. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
+| `LARP_PIPELINE_WORKERS=8` | Request eight pipeline workers at startup and in play. Leave unset for automatic sizing. Memory limits still apply. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
+| `LARP_CLASSIFIER_UINT` | Three shadow and raster classifiers use integer tile flags by default on AMD only. Set `0` to disable or `1` to enable and restart. Forcing this on can cause missing shadows on RTX 5060. |
+| `LARP_SHADOW_LANE_PAIRS=1` | Experiment with paired lanes in two tiled cascade shadow shaders on native Windows with fixed Wave32 NVIDIA hardware. Compare frame times and shadows on foliage and fences at the same camera position. On translation, look for `tiled cascade shadow translation` and `paired=true`. Unset or set to `0` and restart to restore the default. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
+| `LARP_SMT_OFF_TUNING=1` | Experimental on native Windows x64 with at least six matching cores and one logical processor per core. Allow more automatic command translators and more general pipeline work during gameplay. Keeps manual thread limits. May increase CPU contention. Defaults to off and skips restricted or unknown topologies. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
+| `LARP_ANISOTROPY=8` | Optional minimum anisotropic filtering for repeating, mip-filtered textures. Choose 2, 4, 8 or 16 and restart. May sharpen roads at grazing angles and increase GPU work. Preserves stronger filtering and existing LOD bias. It cannot load missing texture mips. Unset by default. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
+| `LARP_MIP_BIAS=auto-soft` | Under **Advanced**, Automatic mip bias uses log₂(render width / display width) for eligible dynamic samplers when created. It replaces the saved manual launcher offset and adds to the game's own bias. At 1712 → 2560 this adds about −0.58. It may sharpen details or increase shimmer. Off by default. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
+| `LARP_FRAME_GENERATION_UI=1` | Experimental DLSS-G HUD and subtitle recomposition. Requires one existing supported UI plane, a matching HUD-less scene and no visible host panel. The opacity mask uses about 8 MiB at 4K, plus SDK copies. Off by default. |
+
+### Reusing uploaded buffers
+
+`LARP_UPLOADED_SLAB_REUSE=1`
+
+Experimental, off by default. Reuse 64 KiB ranges in a separate 16 MiB pool for uploaded objects up to 1 MiB. Requires shadow slabs (default). The first upload also clears up to 65,535 bytes of padding per object. Compare the same streaming route with and without the switch, comparing frame times, memory use, `reused_object_kept_mb` and `reused_object_live_mb` in the card memory summary. Remove the switch to revert.
+
+### Attribution
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
+
+### Private color-target heaps
+
+`LARP_COMMITTED_RT_PLACED_TEST=1`
+
+Experimental, off by default. On native Windows with NVIDIA, try a private heap for eligible single-sample, single-mip 2D color targets. Each new target waits for its initial clear, which can add stalls. Look for `first private color-target heap` in the log. Remove the variable and restart to revert. See [#989](https://github.com/skuza-oss/vodka/issues/989#issuecomment-7672181883).
 
 ## Build from source
 

@@ -58,24 +58,69 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
+const WATER_CODE: (usize, u64) = (78528, 0x50dd_1599_dd20_8467);
+
+// Most programs cannot match either table. Reject them before walking the full
+// bytecode with FNV, both when building the cache key and during translation.
+fn candidate_key(code: &[u8]) -> Option<u64> {
+    let len = code.len();
+    (CODE.iter().any(|r| r.len == len) || LDS_BYTES.iter().any(|e| e.0 == len))
+        .then(|| code_key(code))
+}
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_for(code.len(), code_key(code))
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + use<> {
+    let len = code.len();
+    candidate_key(code).into_iter().flat_map(move |fnv| code_rules_for(len, fnv))
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(|r| match (r.len, r.fnv) {
+            (2240, 0x344d_95a2_00f6_26b7) => fog_tile_bounds(),
+            WATER_CODE => water_resolve_enabled(),
+            _ => true,
+        })
+}
+
+fn fog_tile_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FOG_TILE_BOUNDS")
+        .map_or(true, |v| classifier_setting(Some(&v))))
+}
+
+/// The water resolve's code and its indirect dispatch must agree throughout
+/// the process, including when rebuilding a pipeline from a saved container.
+pub fn water_resolve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_RESOLVE").as_deref() == Ok("1"))
+}
+
+/// Whether the original compute program receives both halves of the water
+/// resolve change. The dispatch checks this once for the known container.
+pub fn water_resolve_for(container: &[u8]) -> bool {
+    if !water_resolve_enabled() {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else { return false };
+    super::translated_program(&c).is_ok_and(|p| {
+        p.stage == super::HwStage::Cs
+            && p.code.len() == WATER_CODE.0
+            && code_key(&p.code) == WATER_CODE.1
+            && code_rules_for(WATER_CODE.0, WATER_CODE.1)
+                .map(|r| (r.from, r.to))
+                .eq([(0x88, 0xe0), (0x1d0, 0x1d8)])
+    })
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
-    for rule in rules {
+    // The iterator holds the original key, so edits cannot affect later matches.
+    for rule in code_rules(code) {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -352,6 +397,10 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs that build the shadow pyramid by sampling exactly on texel edges.
+/// See `Lower::round_shadow_point` for the sampler and instruction restrictions.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -373,16 +422,18 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`] on NVIDIA hosts.
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
+    lowering_of(hash(c), classifier_uint())
 }
 
-fn lowering_of(h: u64) -> Lowering {
+fn lowering_of(h: u64, typed_flags: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -393,12 +444,13 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: rounded_points_for(h, super::host_nvidia),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
         // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
         // while AMD builds need it on to render shaded areas and tiles cleanly
         // (larpcity/larp AMD build, iceboerg00/larp-amd 526e909, MiniXS).
-        uint_buffer: (classifier_uint()
+        uint_buffer: (typed_flags
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
@@ -410,9 +462,28 @@ fn lowering_of(h: u64) -> Lowering {
 fn classifier_uint() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|v| !matches!(v.trim(), "0" | "off"))
+        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|value| classifier_setting(Some(&value)))
     });
-    asked.unwrap_or_else(super::host_is_amd)
+    // The adapter may only become known after the first shader query.
+    classifier_for_host(asked, super::host_is_amd)
+}
+
+fn classifier_for_host(asked: Option<bool>, is_amd: impl FnOnce() -> bool) -> bool {
+    asked.unwrap_or_else(is_amd)
+}
+
+#[test]
+fn classifier_follows_the_current_adapter_unless_overridden() {
+    assert!(!classifier_for_host(None, || false));
+    assert!(classifier_for_host(None, || true));
+    assert!(!classifier_for_host(Some(false), || true));
+    assert!(classifier_for_host(Some(true), || false));
+}
+
+fn classifier_setting(value: Option<&str>) -> bool {
+    // Keep the old presence switch for existing launch scripts, but respect
+    // explicit off values when comparing the two paths.
+    value.is_some_and(|s| !["0", "off", "false", "no"].iter().any(|off| s.trim().eq_ignore_ascii_case(off)))
 }
 
 thread_local! {
@@ -428,6 +499,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -510,6 +582,39 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+// #1172, #1197: only the two measured cascades. The stock stripped form
+// remains the reference, so this is deliberately separate from WHOLE.
+static SHADOW_PAIRS: std::sync::OnceLock<fn(u64, bool)> = std::sync::OnceLock::new();
+
+fn shadow_pair_host(nvidia: bool, wine: bool, wave_ops: bool, min: u32, max: u32) -> bool {
+    nvidia && !wine && wave_ops && (min, max) == (32, 32)
+}
+
+/// Opt in at device creation, before cache lookup. A forced Wave32 retry
+/// on a Wave64 device does not qualify. Proton previously showed dark tiles.
+pub fn enable_shadow_lane_pairs(wine: bool, wave_ops: bool, min: u32, report: fn(u64, bool)) -> bool {
+    shadow_pair_host(super::host_nvidia(), wine, wave_ops, min, super::host_max_wave())
+        && SHADOW_PAIRS.set(report).is_ok()
+}
+
+fn shadow_pair_target(h: u64) -> bool {
+    matches!(h, 0xbe6ce5d849d51127 | 0x922e1d0ee1e19a85)
+}
+
+pub(super) fn shadow_pair_report(h: u64) -> Option<fn(u64, bool)> {
+    SHADOW_PAIRS.get().copied().filter(|_| shadow_pair_target(h))
+}
+
+// Keep ordinary and experimental translations distinct for just these
+// two programs, including when a guarded attempt falls back to stock.
+fn feed_shadow_pairs(f: &mut Feed, h: u64, enabled: bool) -> bool {
+    if enabled && shadow_pair_target(h) {
+        f.u64(11);
+        return true;
+    }
+    false
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -526,13 +631,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    rule_digest(&c, hash(&c), classifier_uint(), SHADOW_PAIRS.get().is_some())
+}
+
+fn rule_digest(c: &Container, h: u64, typed_flags: bool, shadow_pairs: bool) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let mut any = super::translated_program(c)
+        .is_ok_and(|p| candidate_key(&p.code).is_some_and(|fnv| feed_code(&mut f, p.code.len(), fnv)));
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -558,35 +666,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering_of(h);
+    let l = lowering_of(h, typed_flags);
     if l != Lowering::default() {
-        let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
-        } = l;
-        f.u64(4);
-        for on in [alike, halves, batch, counted, chosen_samplers] {
-            f.bool(on);
-        }
-        match own_barriers {
-            None => f.u64(0),
-            Some(dwords) => {
-                f.u64(1);
-                f.u32(dwords);
-            }
-        }
-        f.bool(ordered_views);
-        f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
-            f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
-        }
-        // Only when on, so that the digest of every program the list does not name stays
-        // as it was.
-        if bounded_scalar_reads {
-            f.u64(9);
-        }
+        feed_lowering(&mut f, l);
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -599,7 +681,46 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    any |= feed_shadow_pairs(&mut f, h, shadow_pairs);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+// Query the host flag only for a shader eligible for this rule.
+fn rounded_points_for(h: u64, nvidia: impl FnOnce() -> bool) -> bool {
+    ROUNDED_POINT_SAMPLES.contains(&h) && nvidia()
+}
+
+fn feed_lowering(f: &mut Feed, l: Lowering) {
+    let Lowering {
+        alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+        bounded_scalar_reads, rounded_points, uint_buffer,
+    } = l;
+    f.u64(4);
+    for on in [alike, halves, batch, counted, chosen_samplers] {
+        f.bool(on);
+    }
+    match own_barriers {
+        None => f.u64(0),
+        Some(dwords) => {
+            f.u64(1);
+            f.u32(dwords);
+        }
+    }
+    f.bool(ordered_views);
+    f.bool(exchanged_adds);
+    if let Some((user_data, dword)) = uint_buffer {
+        f.u64(8);
+        f.u64(u64::from(user_data));
+        f.u32(dword);
+    }
+    // Only when on, so that the digest of every program the list does not name stays
+    // as it was.
+    if bounded_scalar_reads {
+        f.u64(9);
+    }
+    if rounded_points {
+        f.u64(12);
+    }
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
@@ -672,7 +793,13 @@ impl Feed {
 }
 
 #[cfg(test)]
+mod code_tests;
+
+#[cfg(test)]
 mod reflection_tests;
+
+#[cfg(test)]
+mod shadow_tests;
 
 #[cfg(test)]
 mod loops_open_tests {
@@ -720,7 +847,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -733,6 +860,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
@@ -747,14 +875,41 @@ mod loops_open_tests {
         }
     }
 
+    #[test]
+    fn rounding_only_rekeys_the_nvidia_min_max_pyramid() {
+        const PYRAMID: u64 = 0x52a8_6f2c_41d1_882b;
+        assert_eq!(ROUNDED_POINT_SAMPLES, &[PYRAMID]);
+        for h in [PYRAMID, PYRAMID ^ 1, 0x9991e29feaa26e3e, 0xbe6ce5d849d51127] {
+            for typed in [false, true] {
+                let key = |nvidia| {
+                    let mut f = Feed(blake3::Hasher::new());
+                    let l = Lowering {
+                        rounded_points: rounded_points_for(h, || {
+                            assert_eq!(h, PYRAMID, "unrelated shader queried the GPU");
+                            nvidia
+                        }),
+                        uint_buffer: typed.then_some((4, 480)),
+                        ..Default::default()
+                    };
+                    assert_eq!(l.rounded_points, nvidia && h == PYRAMID);
+                    if l != Lowering::default() {
+                        feed_lowering(&mut f, l);
+                    }
+                    f.0.finalize()
+                };
+                assert_eq!(key(false) != key(true), h == PYRAMID, "{h:016x}");
+            }
+        }
+    }
+
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
     #[test]
     fn bounded_scalar_reads_name_the_decoration_blur_only() {
         for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
             let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
-            assert_eq!(lowering_of(h), on, "{h:016x}");
+            assert_eq!(lowering_of(h, false), on, "{h:016x}");
         }
-        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53, false).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 }

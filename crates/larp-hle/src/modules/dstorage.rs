@@ -394,6 +394,8 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Unsubmitted commands retained per idle queue after a normal submit.
+const SUBMIT_KEEP_BYTES: usize = 16 << 10;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -760,10 +762,11 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
-        let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+    fn submit(&mut self, id: u64) -> Submission {
+        let Some(lane) = self.lanes.get(&id).filter(|lane| !lane.unsubmitted.is_empty()) else {
+            return Submission::default();
         };
+        let class = lane.class;
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
         if !self
@@ -773,14 +776,14 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
-        let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
-        };
+        let lane = self.lanes.get_mut(&id).expect("the queue still exists under the scheduler lock");
+        let entries = lane.entries();
+        let reads = lane.reads.len();
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -791,8 +794,35 @@ impl Lanes {
                 }
             }
         }
+        // A queue normally submits groups of similar size. Retain the
+        // allocation under that workload, but release one-off large bursts.
+        if lane.unsubmitted.capacity() > SUBMIT_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
+        }
         lane.flush();
+        let submitted = Submission {
+            new_reads: lane.reads.len() > reads,
+            freed_entries: lane.entries() < entries,
+        };
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        submitted
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Submission {
+    new_reads: bool,
+    freed_entries: bool,
+}
+
+impl Submission {
+    fn notify(self, scheduler: &Scheduler) {
+        if self.new_reads {
+            scheduler.work.notify_all();
+        }
+        if self.freed_entries {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1122,8 +1152,7 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            lanes.submit(id).notify(scheduler);
             continue;
         }
         lanes = scheduler
@@ -1149,11 +1178,11 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    // Workers recheck the lane predicate under this lock. Release it first
-    // so a woken worker can start a read without contending with Submit.
+    let submitted = lanes.submit(id);
+    // Workers and waiting producers recheck their predicates under this lock.
+    // Release it before waking either group.
     drop(lanes);
-    scheduler.work.notify_all();
+    submitted.notify(scheduler);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1323,14 +1352,14 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source(Cow::Owned(packed)));
     }
     Ok(source)
 }
@@ -1475,15 +1504,71 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+// Keep at most one ordinary archive read per worker. The buffer leaves
+// the slot during I/O and decoding, including error replay. Nested reads
+// therefore never alias a live source. Outliers leave the slot alone.
+const SOURCE_RETAIN: usize = 2 << 20;
+thread_local! {
+    static FILE_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Debug, PartialEq)]
+struct Source(Cow<'static, [u8]>);
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Cow::Owned(bytes) = &mut self.0
+            && (1..=SOURCE_RETAIN).contains(&bytes.capacity())
+        {
+            let _ = FILE_SCRATCH.try_with(|slot| {
+                let old = slot.take();
+                slot.set(if old.capacity() > bytes.capacity() { old } else { std::mem::take(bytes) });
+            });
+        }
+    }
+}
+
+fn file_buffer(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = if size <= SOURCE_RETAIN { FILE_SCRATCH.take() } else { Vec::new() };
+    bytes.try_reserve_exact(size.saturating_sub(bytes.len())).map_err(|_| E_OUTOFMEMORY)?;
+    // read_exact_at must fill the entire slice before any bytes are exposed.
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
+#[test]
+fn archive_buffers_reuse_storage_without_aliasing_active_reads() {
+    FILE_SCRATCH.set(Vec::new());
+    let first = Source(Cow::Owned(file_buffer(4096).unwrap()));
+    let ptr = first.as_ptr();
+    let nested = Source(Cow::Owned(file_buffer(128).unwrap()));
+    assert_ne!(ptr, nested.as_ptr());
+    drop(first);
+    drop(nested);
+    drop(Source(Cow::Owned(file_buffer(SOURCE_RETAIN + 1).unwrap())));
+    let next = file_buffer(512).unwrap();
+    assert_eq!(next.as_ptr(), ptr);
+    assert_eq!(next.len(), 512);
+    assert_eq!(FILE_SCRATCH.take().capacity(), 0);
+}
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(Source(Cow::Owned(Vec::new())));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1502,26 +1587,22 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
+    let mut bytes = file_buffer(size).map_err(|hr| fail_with_read(request, hr, "allocating source", Some(0)))?;
     read_into(request, &mut bytes)?;
-    Ok(bytes)
+    Ok(Source(Cow::Owned(bytes)))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source(Cow::Borrowed(bytes)));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    read_file_bytes(request)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1666,6 +1747,34 @@ mod queue_tests {
     }
 
     #[test]
+    fn only_a_read_submission_wakes_readers_and_ready_statuses_free_capacity() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 4));
+        assert_eq!(lanes.submit(1), Submission::default());
+
+        let array = Instance::create(
+            Object::new("dstorage test status", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        ).cast::<Instance<StatusArray>>();
+        // Retain a test reference after the status entry releases its own.
+        add_ref_instance::<StatusArray>(array);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        assert_eq!(lanes.submit(1), Submission { new_reads: false, freed_entries: true });
+        // SAFETY: the test still holds a reference and owns the sole status slot.
+        assert_eq!(unsafe { &*array }.state.entries[0].load(Ordering::Acquire), S_OK);
+        release(array);
+
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(4096, ZLIB)), None));
+        assert_eq!(lanes.submit(1), Submission { new_reads: true, freed_entries: false });
+        assert!(lanes.start().is_some());
+    }
+
+    #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(streaming_workers(12, 12, 0), 2);
         assert_eq!(streaming_workers(4, 8, 0), 2);
@@ -1729,6 +1838,33 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn submitting_reuses_small_command_storage_and_releases_large_reservations() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let pending = &mut lanes.lanes.get_mut(&1).unwrap().unsubmitted;
+        pending.reserve(4);
+        let capacity = pending.capacity();
+        assert!(capacity * size_of::<Command>() <= SUBMIT_KEEP_BYTES);
+        let storage = pending.as_ptr();
+
+        for size in [4096, 8192] {
+            push_read(&mut lanes, 1, size);
+            let pending = &lanes.lanes[&1].unsubmitted;
+            assert!(pending.is_empty());
+            assert_eq!(pending.capacity(), capacity);
+            assert_eq!(pending.as_ptr(), storage);
+        }
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.reserve(SUBMIT_KEEP_BYTES / size_of::<Command>() + 1);
+        push_read(&mut lanes, 1, 16_384);
+        let lane = &lanes.lanes[&1];
+        assert_eq!(lane.unsubmitted.capacity(), 0);
+        assert_eq!(
+            lane.reads.iter().map(|(_, r, ..)| r.source_size).collect::<Vec<_>>(),
+            [4096, 8192, 16_384]
+        );
     }
 
     #[test]

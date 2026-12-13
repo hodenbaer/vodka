@@ -34,7 +34,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -164,7 +164,7 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -484,7 +484,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -497,7 +497,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = path.to_lowercase().into();
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -698,12 +698,22 @@ impl Wanted<'_> {
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
-            let mut record = std::mem::take(&mut reader.scratch);
+            // An oversized mip must not consume the reusable allocation.
+            let mut record = if need > SCRATCH_RETAIN_CAP {
+                Vec::new()
+            } else {
+                std::mem::take(&mut reader.scratch)
+            };
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
             if record.len() < need {
+                // Geometric growth can cross the retention limit even when
+                // the requested record fits, discarding the buffer on drop.
+                if need > record.capacity() && record.capacity() > SCRATCH_RETAIN_CAP / 2 {
+                    record.reserve_exact(need - record.len());
+                }
                 record.resize(need, 0);
             }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
@@ -752,16 +762,21 @@ impl Wanted<'_> {
         let Some(store) = STORE.get() else { return };
         let entry = Entry {
             key: self.key,
-            path: self.file.path.clone(),
+            path: Arc::clone(&self.file.path),
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
         if !WRITING.load(Acquire) {
             return;
         }
+        // The single writer drains entries until empty, checking the same
+        // mutex before it sleeps. Only the first entry can need a wake.
+        let wake = queue.is_empty();
         queue.push_back(entry);
         drop(queue);
-        store.wake.notify_one();
+        if wake {
+            store.wake.notify_one();
+        }
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -863,7 +878,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = path.to_lowercase().into();
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -896,6 +911,17 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn queued_textures_share_the_normalized_path_after_file_close() {
+        let file = fake_file("G:/Data/Textures.RPF");
+        let a = make_entry(&file, 0, vec![1; 16]);
+        let b = make_entry(&file, 16, vec![2; 16]);
+        assert!(Arc::ptr_eq(&file.path, &a.path));
+        assert!(Arc::ptr_eq(&a.path, &b.path));
+        drop(file);
+        assert_eq!(&*a.path, "g:/data/textures.rpf");
     }
 
     #[test]
@@ -994,6 +1020,10 @@ mod tests {
             assert!(s.record.capacity() > SCRATCH_RETAIN_CAP);
         }
         let retained_cap = READER.with(|c| c.borrow().scratch.capacity());
+        assert_eq!(READER.with(|c| c.borrow().scratch.as_ptr() as usize), first_ptr);
+        let again = w_normal.get_from(&store).expect("normal read after outlier");
+        assert_eq!(again.record.as_ptr() as usize, first_ptr);
+        assert_eq!(again.bytes(), normal.as_slice());
         assert!(
             retained_cap <= SCRATCH_RETAIN_CAP,
             "oversized buffer ({retained_cap}) must not be retained in TLS"
