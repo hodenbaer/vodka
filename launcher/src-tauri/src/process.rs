@@ -443,21 +443,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let bindings_file = if saved_bindings {
         Some(paths.bindings.clone())
     } else {
-        let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
-            Some(candidate)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
-            Some(candidate)
-        } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
-        }
+        // The file the Keybinds tab edits when none is chosen, then the data
+        // folder's when that one cannot be made (a read-only game folder).
+        let candidate = crate::bindings::default_path(&paths.game_dir, &paths.data_dir);
+        let fallback = paths.data_dir.join("bindings.ini");
+        [candidate, fallback].into_iter().find(|file| {
+            file.is_file()
+                || crate::bindings::save(file, crate::bindings::Bindings::default()).is_ok()
+        })
     };
     if let Some(bindings) = bindings_file {
         child.env("LARP_MNK_BINDINGS", bindings);
@@ -699,6 +692,7 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
 enum StartupError {
     Agility,
     GameBuild,
+    GameImage,
 }
 
 /// Evidence for #908 must arrive in order from the same child's stderr.
@@ -709,11 +703,38 @@ enum SdkFailure {
     Xdxr,
 }
 
+#[derive(PartialEq)]
+enum LlvmAbort {
+    Header,
+    InvalidCast,
+}
+
 fn packs_breakpoint(header: &str) -> bool {
     header
         .strip_prefix("larp: unhandled exception 0x80000003 at larp-image-")
         .and_then(|site| site.strip_suffix(".dll+0x4da6315"))
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// #1173: the Windows message is localized. Match the loader's generated
+// image name and OS error together, never a failure loading some other DLL.
+fn game_image_load_failed(line: &str) -> bool {
+    let Some((path, reason)) = line
+        .strip_prefix("error: loadlibraryexw(")
+        .and_then(|rest| rest.rsplit_once(") failed: "))
+    else {
+        return false;
+    };
+    let reason = reason
+        .strip_suffix(" (image has no relocations; its preferred base may be taken)")
+        .unwrap_or(reason);
+    reason.ends_with("(os error 998)")
+        && path
+            .rsplit(['\\', '/'])
+            .next()
+            .and_then(|name| name.strip_prefix("larp-image-"))
+            .and_then(|name| name.strip_suffix(".dll"))
+            .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[derive(Default)]
@@ -724,6 +745,7 @@ struct Diagnostics {
     fault: Vec<String>,
     terminal: Option<StartupError>,
     sdk: Option<SdkFailure>,
+    llvm_abort: Option<LlvmAbort>,
     /// #927: receipt time, stderr line number and archive offset of the last two failures.
     packs: [Option<(Instant, u64, u64)>; 2],
     stderr_lines: u64,
@@ -775,6 +797,16 @@ impl Diagnostics {
         if line.source != "stderr" || trimmed.is_empty() {
             return;
         }
+        // #1156: both lines must end this child's stderr. The same fast-fail
+        // code without the compiler's own diagnostic is ambiguous (#1176).
+        self.llvm_abort = match (&self.llvm_abort, trimmed) {
+            (_, "program aborted due to an unhandled error:") => Some(LlvmAbort::Header),
+            (
+                Some(LlvmAbort::Header),
+                "invalid cast (producer: 'llvm7.0.1' reader: 'llvm 7.0.1')",
+            ) => Some(LlvmAbort::InvalidCast),
+            _ => None,
+        };
         // A plain exit 1 must end with the diagnostic, not an earlier warning
         // or text quoted by the title. Tracing may prepend a UTC timestamp.
         let trace = trimmed
@@ -806,6 +838,7 @@ impl Diagnostics {
                 "error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound" => {
                     Some(StartupError::GameBuild)
                 }
+                _ if game_image_load_failed(trimmed) => Some(StartupError::GameImage),
                 _ => None,
             }
         };
@@ -858,6 +891,18 @@ impl Diagnostics {
         let lower = self.fault.join("\n").to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
             .then_some("The game could not read packs.rpf. Verify your game files and try again.")
+    }
+
+    fn exit_message(&self, kind: Kind, code: Option<i32>, tail: &str) -> String {
+        if self.llvm_abort == Some(LlvmAbort::InvalidCast)
+            && code == Some(0xC000_0409_u32 as i32)
+            && kind != Kind::Profile
+            && self.panic.is_none()
+            && tail.is_empty()
+        {
+            return "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.".into();
+        }
+        diagnose_run(kind, code, self.panic.as_deref(), tail)
     }
 
     fn startup_error(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<StartupError> {
@@ -1274,7 +1319,7 @@ fn diagnose_exit(
     let code = report.exit.code();
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    let message = diagnostics.exit_message(kind, code, &tail);
     (message, diagnostics.startup_error(kind, code, &tail))
 }
 
@@ -1481,6 +1526,7 @@ mod tests {
     const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=Fehler (0x887E0003)";
     const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is invalid.";
     const PIECES: &str = "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound";
+    const IMAGE: &str = r"Error: LoadLibraryExW(C:\cache (local)\images\larp-image-12fcea8f20a2828b.dll) failed: Invalid access to memory location. (os error 998)";
     const THROW: &str = "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
     const XDXR: &str = "  title said: D3D12 XDXR Error:";
     const CPP: i32 = 0xE06D_7363_u32 as i32;
@@ -1603,6 +1649,7 @@ mod tests {
         for (error, key) in [
             (Some(StartupError::Agility), serde_json::json!("agility")),
             (Some(StartupError::GameBuild), serde_json::json!("gameBuild")),
+            (Some(StartupError::GameImage), serde_json::json!("gameImage")),
             (None, serde_json::Value::Null),
         ] {
             let status = serde_json::to_value(Status {
@@ -1633,7 +1680,12 @@ mod tests {
             Some(StartupError::GameBuild)
         );
         assert_eq!(recovery(Kind::Shaders, 1, &[PIECES]), None);
-        for text in [HOST, SDK, PIECES] {
+        assert_eq!(
+            recovery(Kind::Play, 1, &[IMAGE]),
+            Some(StartupError::GameImage)
+        );
+        assert_eq!(recovery(Kind::Shaders, 1, &[IMAGE]), None);
+        for text in [HOST, SDK, PIECES, IMAGE] {
             assert_eq!(recovery(Kind::Profile, 1, &[text]), None);
             assert_eq!(
                 recovery(Kind::Play, 1, &[text, "Error: missing file"]),
@@ -1666,6 +1718,28 @@ mod tests {
             &format!("{PIECES} (ignored)"),
         ] {
             assert_eq!(recovery(Kind::Play, 1, &[text]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn game_image_recovery_matches_the_loader_across_windows_languages() {
+        let localized = IMAGE.replace("Invalid access to memory location.", "Ungültiger Zugriff.");
+        let no_relocations =
+            format!("{localized} (image has no relocations; its preferred base may be taken)");
+        for line in [&localized, &no_relocations] {
+            assert_eq!(
+                recovery(Kind::Play, 1, &[line]),
+                Some(StartupError::GameImage)
+            );
+        }
+        for line in [
+            IMAGE.replace("998", "1998"),
+            IMAGE.replace("larp-image-", "other-"),
+            IMAGE.replace("12fcea8f20a2828b", "invalid"),
+            format!("title said: {IMAGE}"),
+            format!("{IMAGE} (ignored)"),
+        ] {
+            assert_eq!(recovery(Kind::Play, 1, &[&line]), None, "{line}");
         }
     }
 
@@ -1844,6 +1918,55 @@ mod tests {
                 assert!(text.starts_with(&format!("GPU failure (0x{code:08X})")), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn llvm_cast_requires_the_terminal_stderr_pair_and_a_matching_fast_fail() {
+        let header = "Program aborted due to an unhandled Error:";
+        let cast = "Invalid cast (Producer: 'LLVM7.0.1' Reader: 'LLVM 7.0.1')";
+        let code = Some(0xC000_0409_u32 as i32);
+        let matched = diagnostics(&[header, cast]);
+        for kind in [Kind::Play, Kind::Shaders] {
+            let message = matched.exit_message(kind, code, "");
+            assert!(message.contains("LLVM") && message.contains("0xC0000409"));
+        }
+        for (kind, exit, tail) in [
+            (Kind::Profile, code, ""),
+            (Kind::Play, Some(1), ""),
+            (Kind::Play, code, "host GPU failure: device removed"),
+        ] {
+            assert_eq!(
+                matched.exit_message(kind, exit, tail),
+                diagnose_run(kind, exit, None, tail)
+            );
+        }
+        for lines in [
+            vec![],
+            vec![header],
+            vec![cast],
+            vec![header, "progress", cast],
+            vec![header, cast, "progress"],
+            vec![header, "title said: Invalid cast"],
+            vec!["panicked at src/lib.rs:5", header, cast],
+        ] {
+            let d = diagnostics(&lines);
+            assert_eq!(
+                d.exit_message(Kind::Play, code, ""),
+                diagnose_run(Kind::Play, code, d.panic.as_deref(), "")
+            );
+        }
+        let mut d = diagnostics(&[header]);
+        d.observe(
+            &Line {
+                source: "stdout",
+                text: cast.into(),
+            },
+            &cast.to_ascii_lowercase(),
+        );
+        assert_eq!(
+            d.exit_message(Kind::Play, code, ""),
+            diagnose_run(Kind::Play, code, None, "")
+        );
     }
 
     #[test]
@@ -2039,6 +2162,60 @@ mod tests {
         config.paths.bindings = game.join(GAME_EXE);
         let err = prepare_command(&config, root, Kind::Play).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
+    }
+
+    #[test]
+    fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let play = || {
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(k, _)| *k == "LARP_MNK_BINDINGS")
+                .and_then(|(_, v)| v.map(PathBuf::from))
+                .unwrap()
+        };
+        let tab = || {
+            let paths = &config.paths;
+            crate::bindings::resolve_path(&paths.bindings, &paths.game_dir, &paths.data_dir, root)
+        };
+        let in_game = game.join("bindings.ini");
+        let in_data = config.paths.data_dir.join("bindings.ini");
+
+        // A game folder that takes no bindings.ini (a folder of that name stands in
+        // for a read-only one): Play makes the defaults in the data folder, and the
+        // Keybinds tab edits them there.
+        fs::create_dir(&in_game).unwrap();
+        assert_eq!(play(), in_data);
+        assert_eq!(tab(), in_data);
+
+        // The file in use stays in use once the game folder can be written again.
+        fs::remove_dir(&in_game).unwrap();
+        fs::write(&in_data, b"edited bindings").unwrap();
+        assert_eq!(play(), in_data);
+        assert_eq!(tab(), in_data);
+        assert!(!in_game.exists());
+        assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
+
+        // A file in the game folder comes first for both.
+        fs::write(&in_game, b"custom bindings").unwrap();
+        assert_eq!(play(), in_game);
+        assert_eq!(tab(), in_game);
     }
 
     #[test]
