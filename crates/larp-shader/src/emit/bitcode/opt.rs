@@ -97,6 +97,9 @@ pub const MODULE: u32 =
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
+/// bvh_skinning:CSComputeSkinningPedVelocity (#1162).
+const PED_VELOCITY: u64 = 0xdd24_ff46_af3a_e6ee;
+
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -677,16 +680,26 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_for(passes, crate::emit::by_hash::current_hash(), crate::emit::lower::host_is_amd());
+    }
+
+    fn optimise_for(&mut self, passes: u32, hash: u64, amd: bool) {
+        let mut ped_search = amd && hash == PED_VELOCITY && passes & FACTS != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                }
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -4548,6 +4561,86 @@ impl Module {
         }
     }
 
+    /// RDNA 3 can take the wrong side of a repeated count test after a
+    /// record search (LeagueRaINi, larp-amd#1026, VGLALALA, vodka#1162).
+    /// A record other than -1 proves the first search ran. Fold only the
+    /// repeated branch. Keeping the skip edge into the join is important:
+    /// otherwise REUSE can share a handle from inside the divergent search
+    /// loop with code after it, losing lanes on some compilers.
+    fn fold_ped_search(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let compare = |test: V, k: u32| {
+            let V::Inst(i) = test else { return None };
+            let Op::Cmp(op, a, b) = self.insts[i as usize].op else { return None };
+            if !matches!(op, pred::EQ | pred::NE) {
+                return None;
+            }
+            let constant = Some((32, u64::from(k)));
+            if self.int_k(a) == constant {
+                Some((b, op == pred::EQ))
+            } else if self.int_k(b) == constant {
+                Some((a, op == pred::EQ))
+            } else {
+                None
+            }
+        };
+        for &join in &tree.order {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[join].term else { continue };
+            let Some((V::Inst(phi), equal)) = compare(test, u32::MAX) else { continue };
+            let found = if equal { no } else { yes };
+            if yes == no || found == 0 || tree.preds[found][..] != [join] || !self.blocks[join].phis.contains(&phi) {
+                continue;
+            }
+            let Op::Phi(incoming) = &self.insts[phi as usize].op else { continue };
+            let missing = |v| self.int_k(v) == Some((32, u64::from(u32::MAX)));
+            if !incoming.iter().any(|&(v, _)| missing(v))
+                || incoming.len() != tree.preds[join].len()
+                || incoming.iter().any(|&(_, from)| !tree.preds[join].contains(&from))
+                || tree.preds[join].iter().any(|p| !incoming.iter().any(|(_, from)| from == p))
+            {
+                continue;
+            }
+            // Every incoming edge that could give a record must be on the
+            // non-empty side of the same count test. Search its dominators.
+            let Some(mut arm) = incoming
+                .iter()
+                .filter_map(|&(v, from)| (!missing(v)).then_some(from))
+                .reduce(|a, b| tree.common(a, b))
+            else {
+                continue;
+            };
+            while arm != 0 {
+                if let [first] = tree.preds[arm][..]
+                    && Self::dominates(&tree.idom, first, join)
+                    && !Self::dominates(&tree.idom, arm, join)
+                    && let Some(Term::CondBr(c, t, f)) = self.blocks[first].term
+                    && t != f
+                    && let Some((V::Inst(_), empty)) = compare(c, 0)
+                    && arm == (if empty { f } else { t })
+                    && let Some((again, t, f)) = tree.order.iter().find_map(|&b| {
+                        match self.blocks[b].term {
+                            Some(Term::CondBr(test, t, f))
+                                if test == c && t != f && Self::dominates(&tree.idom, found, b) =>
+                            {
+                                Some((b, t, f))
+                            }
+                            _ => None,
+                        }
+                    })
+                {
+                    let known = self.bool(!empty);
+                    self.blocks[again].term = Some(Term::CondBr(known, t, f));
+                    return true;
+                }
+                arm = tree.idom[arm];
+            }
+        }
+        false
+    }
+
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
@@ -4801,6 +4894,40 @@ impl Module {
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
         }
+    }
+
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` is `br c, b, a`. One
+    /// instruction less where nothing else reads the negation.
+    ///
+    /// It is also the only form measured to hold on AMD's compiler (an RX
+    /// 7800 XT, driver of December 2026): the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the
+    /// facts of its early exit had made a `select c, exit, true` the plain
+    /// negation, and the scene lost its direct sunlight. The two forms compute
+    /// the same for every input, so the host's compiler is what tells them
+    /// apart. From iceboerg00/larp-amd 5414ec2 (amd-4.7).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Simplifies the CFG in place by folding identical-target conditional
@@ -10057,6 +10184,102 @@ mod pr3145_tests {
             .collect()
     }
 
+    // Two searches guarded by the same count. Use a non-uniform handle
+    // in the first loop and again after the join so ALL exercises REUSE.
+    // The second store operand identifies the loop (1), the expected write
+    // (2) and the wrong successor of the repeated branch (3).
+    fn ped_searches(inverted: bool, repeat: bool, bypass: bool) -> Module {
+        let Kit { mut m, b: entry, reads, writes, .. } = kit();
+        let [skip, start, header, latch, join, body, wrong, work, exit] = [(); 9].map(|_| m.new_block());
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(ty);
+        let heap = m.function("dx.op.createHandleFromHeap", ty, Some(Attr::ReadNone), false);
+        let (zero, one, two, three, missing) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(u32::MAX));
+        let count = m.call(entry, reads, vec![zero, zero]);
+        let heap_args = vec![m.i32(218), count, m.bool(false), m.bool(true)];
+        let test = m.cmp(entry, if inverted { pred::NE } else { pred::EQ }, count, zero);
+        let branch = |c, empty, nonempty| {
+            if inverted { Term::CondBr(c, nonempty, empty) } else { Term::CondBr(c, empty, nonempty) }
+        };
+        m.terminate(entry, branch(test, skip, start));
+        if bypass {
+            let x = m.call(skip, reads, vec![one, one]);
+            let bypass = m.cmp(skip, pred::EQ, x, zero);
+            m.terminate(skip, Term::CondBr(bypass, body, join));
+        } else {
+            m.terminate(skip, Term::Br(join));
+        }
+        m.terminate(start, Term::Br(header));
+        let index = m.phi(header, i32t);
+        let first = m.call(header, heap, heap_args.clone());
+        m.call(header, writes, vec![first, one]);
+        let result = m.call(header, reads, vec![index, count]);
+        let more = m.cmp(header, pred::IULT, index, count);
+        m.terminate(header, Term::CondBr(more, latch, join));
+        let next = m.bin(latch, Bin::Add, index, one);
+        m.set_phi(index, vec![(zero, start), (next, latch)]);
+        m.terminate(latch, Term::Br(header));
+        let record = m.phi(join, i32t);
+        m.set_phi(record, vec![(missing, skip), (result, header)]);
+        let found = m.cmp(join, if inverted { pred::NE } else { pred::EQ }, missing, record);
+        m.terminate(join, branch(found, exit, body));
+        let again = if repeat { test } else { m.cmp(body, pred::EQ, count, three) };
+        m.terminate(body, branch(again, wrong, work));
+        m.call(wrong, writes, vec![count, three]);
+        m.terminate(wrong, Term::Br(exit));
+        let second = m.call(work, heap, heap_args);
+        m.call(work, writes, vec![second, two]);
+        m.terminate(work, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        m
+    }
+
+    fn ped_writes(m: &Module) -> BTreeMap<u64, V> {
+        m.dominator_tree().order.into_iter()
+            .flat_map(|b| stores(m, b))
+            .map(|args| (m.int_k(args[1]).unwrap().1, args[0]))
+            .collect()
+    }
+
+    #[test]
+    fn amd_ped_velocity_takes_the_nonempty_branch_and_keeps_loop_handles_local() {
+        for passes in [FOLD | FACTS, ALL] {
+            for inverted in [false, true] {
+                let mut m = ped_searches(inverted, true, false);
+                m.optimise_for(passes, PED_VELOCITY, true);
+                let writes = ped_writes(&m);
+                assert_eq!(writes.keys().copied().collect::<Vec<_>>(), [1, 2]);
+                assert_ne!(writes[&1], writes[&2], "the loop must not supply the second handle");
+                m.write();
+            }
+        }
+    }
+
+    #[test]
+    fn ped_velocity_fold_is_specific_to_amd_facts_and_the_exact_hash() {
+        let run = |passes, hash, amd| {
+            let mut m = ped_searches(false, true, false);
+            m.optimise_for(passes, hash, amd);
+            assert!(ped_writes(&m).contains_key(&3));
+            m.write()
+        };
+        let original = run(ALL, PED_VELOCITY, false);
+        assert_eq!(run(ALL, PED_VELOCITY ^ 1, true), original);
+        assert_eq!(run(ALL, 0, true), original);
+        run(ALL & !FACTS, PED_VELOCITY, true);
+    }
+
+    #[test]
+    fn a_different_test_or_a_path_around_the_record_check_is_not_folded() {
+        for (repeat, bypass) in [(false, false), (true, true)] {
+            let mut m = ped_searches(false, repeat, bypass);
+            m.optimise_for(ALL, PED_VELOCITY, true);
+            assert!(ped_writes(&m).contains_key(&3));
+        }
+    }
+
     #[test]
     fn constants_and_identities_fold() {
         let Kit {
@@ -10169,6 +10392,35 @@ mod pr3145_tests {
             then,
             other,
             join,
+        }
+    }
+
+    #[test]
+    fn negated_shadow_branches_keep_both_successors_and_drop_unused_xors() {
+        for negations in 1..=3 {
+            let Diamond { k: Kit { mut m, b, writes, .. }, x, y, c, then, other, .. } = diamond();
+            let yes = m.bool(true);
+            let mut condition = c;
+            for n in 0..negations {
+                condition = if n % 2 == 0 {
+                    m.bin(b, Bin::Xor, condition, yes)
+                } else {
+                    m.bin(b, Bin::Xor, yes, condition)
+                };
+            }
+            m.terminate(b, Term::CondBr(condition, then, other));
+            m.call(then, writes, vec![x, x]);
+            m.call(other, writes, vec![y, y]);
+            m.optimise(DEAD);
+            assert_eq!(body(&m, b), 3 + negations);
+            m.optimise(FOLD | DEAD);
+            let Some(Term::CondBr(test, t, f)) = m.term(b) else { panic!("missing condition") };
+            assert_eq!(test, c);
+            let (on_true, on_false) = if negations % 2 == 0 { (x, y) } else { (y, x) };
+            assert_eq!(stores(&m, t), [[on_true, on_true]]);
+            assert_eq!(stores(&m, f), [[on_false, on_false]]);
+            assert_eq!(body(&m, b), 3, "the two reads and their comparison");
+            m.write();
         }
     }
 
