@@ -284,7 +284,12 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    if crate::xefg::presents() {
+    let asked = asked();
+    let xess = crate::xefg::presents();
+    if (asked != 0 || xess) && crate::dlss::using_taau() {
+        return "Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.".to_owned();
+    }
+    if xess {
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
@@ -296,7 +301,6 @@ pub fn status() -> String {
             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
         };
     }
-    let asked = asked();
     if asked == 0 {
         return String::new();
     }
@@ -307,11 +311,6 @@ pub fn status() -> String {
         Ok(found) => found,
         Err(why) => return format!("Not there: {why}."),
     };
-    // The layer's upscaler, whose dispatch gives the inputs: as the title
-    // was last told, without fixing what it is told first.
-    if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
-    }
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
@@ -351,8 +350,14 @@ fn wanted() -> (Generator, u32) {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
+    // Keep ASKED intact for the next upscaler switch. The existing off
+    // path at present retires any outstanding work from the previous mode.
+    let count = asked();
+    if count == 0 || crate::dlss::using_taau() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
+        Some(Ok(most)) if can(generator) => (generator, count.min(most_now(generator, *most))),
         _ => (generator, 0),
     }
 }
@@ -954,6 +959,27 @@ enum Shown {
     Kept,
 }
 
+/// Space pictures from the first Present call. Capture and generation can
+/// already have taken more than half a frame by then (#1144, #1191).
+fn schedule_remaining(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    started: Instant,
+    first_present: Option<Instant>,
+    interval: Duration,
+    each: u32,
+) {
+    let Some(first) = first_present else {
+        // No intermediate picture was submitted. The original is due now.
+        waiting.push_back((started, Shown::Kept));
+        return;
+    };
+    let step = interval / (each + 1);
+    for k in 1..each {
+        waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+    }
+    waiting.push_back((first + step * each, Shown::Kept));
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1087,8 +1113,8 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> Option<Instant> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1098,7 +1124,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = back.ok()?;
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1141,17 +1167,18 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
+        ran.then(|| self.present())
     }
 
-    fn present(&self) {
+    fn present(&self) -> Instant {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
+        // A blocking Present already consumes part of the interval.
+        let at = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
         PRESENTED.fetch_add(1, Relaxed);
+        at
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1599,12 +1626,8 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let first = p.show(host, Shown::Generated(0));
+    schedule_remaining(&mut p.waiting, now, first, p.interval, each);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2172,6 +2195,41 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{Duration, Instant, Shown, VecDeque, schedule_remaining};
+
+    #[test]
+    fn fsr_spacing_starts_when_the_first_present_is_submitted() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(32);
+        for preparation_ms in [0, 5, 23] {
+            let first = start + Duration::from_millis(preparation_ms);
+            let mut queue = VecDeque::new();
+            schedule_remaining(&mut queue, start, Some(first), interval, 1);
+            let (due, shown) = queue.pop_front().unwrap();
+            assert_eq!(due.saturating_duration_since(first), Duration::from_millis(16));
+            assert!(shown == Shown::Kept && queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn fsr_later_pictures_share_the_first_present_deadline_origin() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(6);
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3);
+        for (ms, picture) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
+            assert!(queue.pop_front() == Some((first + Duration::from_millis(ms), picture)));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fsr_never_waits_for_a_generated_picture_that_was_not_submitted() {
+        let start = Instant::now();
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, None, Duration::from_millis(32), 1);
+        assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {

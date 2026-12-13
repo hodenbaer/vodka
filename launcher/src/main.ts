@@ -190,6 +190,7 @@ let tokensOpen = false
 let colorSaveTimer: number | undefined
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
+let savedBindings: Bindings | undefined
 let bindingsPath = ''
 let bindingsExists = false
 let bindingsLoading = false
@@ -205,6 +206,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
+let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
 
 /* ============================================================================
  * Utilities
@@ -469,9 +471,11 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
-  if (startupError === 'gameBuild') {
+  if (startupError === 'gameBuild' || startupError === 'gameImage') {
     return {
-      text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
+      text: startupError === 'gameImage'
+        ? 'Windows could not load the game image (error 998). Check that the selected folder contains the original game_scarlett_master.exe.'
+        : 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
       actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
     }
   }
@@ -590,6 +594,12 @@ function flashSaved(label: string): void {
 function updateSyncPill(): void {
   const pill = el('settings-sync-pill')
   if (!pill) return
+  if (settingsTab === 'keybinds' && bindingsError) {
+    pill.classList.remove('is-busy', 'is-flash')
+    pill.innerHTML = `<span class="dot warn"></span><span>${tx('Error')}</span>`
+    pill.title = backendText(bindingsError)
+    return
+  }
   if (savingCount > 0) {
     pill.classList.add('is-busy')
     pill.innerHTML = `<span class="dot live"></span><span>${tx('Saving…')}</span>`
@@ -604,9 +614,9 @@ function updateSyncPill(): void {
   pill.title = t('Changes save automatically')
 }
 
-function reportSaveFailure(error: unknown): void {
+function reportSaveFailure(error: unknown, actions?: NoticeAction[]): void {
   lastSaveFailure = { error }
-  setNotice(error, true)
+  setNotice(error, true, actions)
 }
 
 function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
@@ -676,7 +686,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Auto is FSR on a card known not to be NVIDIA. A card not identified yet keeps what is saved.
+  const autoIsFsr = nextValue === 'default' && ['amd', 'intel'].includes(vendor(hardware))
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) || autoIsFsr)) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -685,7 +697,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
+  // Name the option as its own control labels it: "default" is Off, Borderless or Full for some settings.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off')
     : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${t(valLabel)}`
 
@@ -1115,6 +1130,11 @@ function updateShaderDrawer(): void {
     }
   }
   if (cancelBtn) cancelBtn.disabled = stopping
+  const autoPlay = el<HTMLInputElement>('after-shaders-play')
+  if (autoPlay) {
+    autoPlay.checked = !!playAfterShaders?.enabled
+    autoPlay.disabled = starting || stopping || !ready || !playAfterShaders
+  }
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
@@ -1189,7 +1209,7 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  if (!isNvidiaGpu() || settingValue('upscaler') === 'off') return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -1246,6 +1266,7 @@ function renderMfgBannerOnPlay(): string {
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
+  if (up === 'off') return ''
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const gen = settingValue('frame_generator')
@@ -1270,6 +1291,21 @@ function renderXessBannerOnPlay(): string {
         </button>
       </div>
     </div>`
+}
+
+// The game's TAAU path never submits depth and motion vectors to the
+// frame generator (#1175). Keep the selected multiplier for later use.
+function frameGenerationHint(): string {
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') {
+    if (settingValue('upscaler') === 'off') {
+      return t('Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.')
+    }
+    const gen = settingValue('frame_generator')
+    if (gen === 'xess' && !isIntelGpu()) return t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+    if (gen === 'fsr') return t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+  }
+  return t('Adds extra frames for smoother motion.')
 }
 
 function renderQuickGraphicsInner(): string {
@@ -1308,11 +1344,7 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+        frameGenerationHint(),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1416,6 +1448,10 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
+          <label class="shader-autoplay">
+            ${renderSwitch('after-shaders', 'play', 'Start the game when shader preparation finishes', !!playAfterShaders?.enabled, !playAfterShaders)}
+            ${tx('Start the game when shader preparation finishes')}
+          </label>
         </div>
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
@@ -1442,7 +1478,8 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  const desc = def.key === 'frame_generation' ? frameGenerationHint()
+    : dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description
@@ -1719,7 +1756,7 @@ function renderUpscalingCallout(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked) return ''
+  if (!runtimesChecked || settingValue('upscaler') === 'off') return ''
   const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
@@ -1874,7 +1911,8 @@ function mouseButtonToToken(button: number): string | null {
 }
 
 function applyBindings(payload: BindingsPayload): void {
-  bindingsState = payload.bindings
+  savedBindings = payload.bindings
+  bindingsState = structuredClone(savedBindings)
   bindingsPath = payload.path
   bindingsExists = payload.exists
   bindingsError = undefined
@@ -1891,6 +1929,7 @@ async function refreshBindings(notify = false): Promise<void> {
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
     })
     if (revision !== bindingsRevision) return
     applyBindings(payload)
@@ -1914,7 +1953,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsSaveTimer = undefined
   if (!bindingsState && !reset) return bindingsQueue
   const revision = ++bindingsRevision
-  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir, dataDir: config.paths.dataDir }
   const snapshot = reset ? undefined : structuredClone(bindingsState)
   bindingsLoading = reset
   if (reset) {
@@ -1927,8 +1966,13 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsQueue = bindingsQueue.then(async () => {
     const payload = reset
       ? await invoke<BindingsPayload>('reset_bindings', paths)
-      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot })
-    if (revision !== bindingsRevision) return
+      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot, expected: savedBindings })
+    // Queued edits compare against the preceding successful write even if
+    // the screen already holds a newer edit.
+    if (revision !== bindingsRevision) {
+      savedBindings = payload.bindings
+      return
+    }
     applyBindings(payload)
     if (!config.paths.bindings && payload.path) {
       config.paths.bindings = payload.path
@@ -1938,7 +1982,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   }).catch(error => {
     if (revision !== bindingsRevision) return
     bindingsError = error instanceof Error ? error.message : String(error)
-    reportSaveFailure(error)
+    reportSaveFailure(error, [{ label: 'Reload', action: 'reload-bindings', primary: true }])
   }).finally(() => {
     savingCount = Math.max(0, savingCount - 1)
     updateSyncPill()
@@ -2295,6 +2339,7 @@ function replaceContent(host: HTMLElement, html: string): void {
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
+  updateSyncPill()
 
   // Update underline tabs active state
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
@@ -3113,6 +3158,8 @@ async function refreshSettings(report = false): Promise<void> {
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
   if (updateInstalling) return Promise.resolve(false)
+  // Don't automatically launch a different executable or game folder.
+  playAfterShaders = undefined
   if (key !== 'cacheDir') return savePath(key, value)
   // The input's change event runs on blur, before Open receives its click.
   // Keep that edit's result even if validation finishes before the click.
@@ -3162,7 +3209,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
       return false
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    // Without a chosen file, the bindings file follows the game and data folders.
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') {
       bindingsRevision++
       bindingsState = undefined
       bindingsLoading = false
@@ -3202,7 +3250,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
@@ -3239,7 +3287,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
@@ -3260,9 +3308,15 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     }
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
+    // A folder selection can finish while the automatic launch waits for saves.
+    if (requestedPaths && Object.entries(requestedPaths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // Bind the switch to the exact paths sent to Prepare. Changing a path
+    // disarms it until another preparation starts, even after a tab change.
+    if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, enabled: false }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
+    if (kind === 'shaders') playAfterShaders = undefined
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -3273,6 +3327,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
 
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
+  playAfterShaders = undefined
   stopping = true
   updateChrome()
   try {
@@ -4426,6 +4481,10 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.afterShaders && target instanceof HTMLInputElement) {
+      if (playAfterShaders && process?.active && process.kind === 'shaders') {
+        playAfterShaders.enabled = target.checked && !target.disabled
+      }
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -4490,6 +4549,7 @@ function wireEvents(): void {
 
     if (target.dataset.path === 'cacheDir') {
       // Invalidate older checks as soon as typing resumes, before the next blur.
+      playAfterShaders = undefined
       cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
@@ -4869,6 +4929,33 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+function handleProcessStatus(payload: ProcessStatus): void {
+  const wasActive = !!process?.active
+  const wasPreparing = wasActive && process?.kind === 'shaders'
+  process = payload
+  if (tab === 'Mods' && wasActive !== process.active) renderPane()
+  if (process.active && !wasActive) resetLiveMetrics(process.kind)
+  if (!process.active) {
+    const interrupted = process.cancelled || process.failed
+    // A 100% progress update can precede cancellation or a failed exit.
+    const requestedPaths = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
+      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders.paths : undefined
+    playAfterShaders = undefined
+    stopping = false
+    if (process.kind === 'shaders') shaderResult = { interrupted }
+    telemetry.startedAt = null
+    if (process.failed && process.message) {
+      const refined = refineFailureNotice(process)
+      setNotice(refined.text, true, refined.actions)
+    } else {
+      setNotice(process.message, process.failed)
+    }
+    if (process.kind === 'play') void refreshSettings()
+    if (requestedPaths) void launchProcess('play', requestedPaths)
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
@@ -4877,25 +4964,7 @@ async function main(): Promise<void> {
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
+    listen<ProcessStatus>('process-status', ({ payload }) => handleProcessStatus(payload)),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
       const currentKind = process?.kind

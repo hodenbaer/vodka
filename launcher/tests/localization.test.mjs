@@ -151,6 +151,18 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
+test('PC Setup localizes the missing mesh shader warning while keeping the device name', async () => {
+  const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(warning)))
+  const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog[warning]?.trim(), code)
+    assert.equal(backendText(adapter + warning), adapter + catalog[warning])
+  }
+})
+
 test('shader preparation modes are available in Advanced and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')
@@ -256,7 +268,7 @@ function requiredMessages() {
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
-  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import']
+  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import', 'bindings']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
@@ -268,6 +280,8 @@ function requiredMessages() {
     "Stop the current operation before importing saves.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
+    "bindings.ini changed outside the launcher. Your changes were not saved. Reload the file and try again.",
+    "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
   ]) {
@@ -352,11 +366,14 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.notEqual(t('Open Runtimes'), 'Open Runtimes')
     assert.equal(show('gameBuild'), 'notice-pick-game')
     assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    assert.equal(show('gameImage'), 'notice-pick-game')
+    assert.match(host.innerHTML, /998/)
+    assert.match(host.innerHTML, /game_scarlett_master\.exe/)
   }
   assert.deepEqual(calls, [])
   state.wireEvents()
   for (const key of [null, 'Enter', ' ']) {
-    for (const failure of ['agility', 'gameBuild']) {
+    for (const failure of ['agility', 'gameBuild', 'gameImage']) {
       state.tab = 'Settings'
       state.capturingBind = { action: 'jump', index: 0 }
       canvas.scrollTop = 800
