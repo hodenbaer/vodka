@@ -858,16 +858,23 @@ impl Layout {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
-                // Only join rows when both sides are tightly packed. Keep the
-                // usual row copies for large surfaces and never cross a depth gap.
-                if m.pitch == m.width && row_pitch == bytes && slice_len <= 64 * 1024 {
-                    copy_run::<DETILE>(
-                        src,
-                        dst,
-                        base as usize,
-                        z as usize * depth_pitch,
-                        slice_len,
-                    );
+                // Only join rows when both sides are tightly packed. Tests on
+                // Zen 3 showed mixed results for 64 KiB planes, so leave large
+                // surfaces in the row loop. Never cross a depth gap.
+                if m.pitch == m.width && row_pitch == bytes && slice_len <= 32 * 1024 {
+                    // Bound each copy: a single large memcpy was slower on
+                    // Windows/Zen 3 for tightly packed, unaligned buffers.
+                    const CHUNK: usize = 2048;
+                    let linear_z = z as usize * depth_pitch;
+                    let tiled_z = base as usize;
+                    let mut at = 0;
+                    while slice_len - at >= CHUNK {
+                        copy_run::<DETILE>(src, dst, tiled_z + at, linear_z + at, CHUNK);
+                        at += CHUNK;
+                    }
+                    if at < slice_len {
+                        copy_run::<DETILE>(src, dst, tiled_z + at, linear_z + at, slice_len - at);
+                    }
                     continue;
                 }
                 for y in 0..m.height {
@@ -1565,9 +1572,10 @@ mod tests {
     #[test]
     fn linear_copies_respect_row_and_depth_padding_at_the_batch_limit() {
         for (width, height, pad) in [
-            (64, 255, 0),
+            (64, 127, 0),
+            (64, 128, 0),
+            (64, 129, 0),
             (64, 256, 0),
-            (64, 257, 0),
             (63, 16, 0),
             (64, 16, 7),
         ] {
