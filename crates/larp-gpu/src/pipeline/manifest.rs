@@ -82,6 +82,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
+    "LARP_SMT_OFF_TUNING",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_TRACE_MS",
@@ -269,8 +270,13 @@ pub(crate) fn load() {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
+    // Select the adapter before choosing both the blob folder and the
+    // replacement identity used by the pipeline workers.
+    if super::blobs::dir().is_none() || crate::host::host().is_none() {
+        return;
+    }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+        tracing::debug!("pipeline warm manifest: off, no reusable pipeline blob folder");
         return;
     };
     let began = std::time::Instant::now();
@@ -314,10 +320,14 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_blob(key).map(|name| to_hex(&name))
+}
+
+/// The warm-up workers can query the disk index with these bytes directly.
+pub(super) fn expected_blob(key: &str) -> Option<[u8; 16]> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    state(loaded).entries.get(&key).copied()
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -480,7 +490,7 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(32), |mut text, b| {
         let _ = write!(text, "{b:02x}");
@@ -552,9 +562,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    // Key the same active shadow variant as the pipeline workers. Without a
-    // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -769,7 +776,7 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_CONTROLS", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_SMT_OFF_TUNING",
             "LARP_STREAM_PRESSURE_MARGIN_PCT",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
