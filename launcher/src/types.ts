@@ -140,7 +140,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'gameImage' | null
 }
 
 export interface LogLine {
@@ -194,6 +194,7 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>

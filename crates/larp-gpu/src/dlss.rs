@@ -308,10 +308,15 @@ fn selection() -> u64 {
     }
 }
 
-/// DLSS or FSR answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu).
-pub(crate) fn on() -> bool {
-    upscaler() != OWN
+/// TAAU supplies no frame-generation inputs. Before the first selection
+/// only an explicit TAAU request counts. Auto can still be probing adapters.
+/// A live change takes effect at the same reset as the render targets.
+pub(crate) fn using_taau() -> bool {
+    taau_for(TAKEN.load(Relaxed), ASKED_UPSCALER.load(Relaxed))
+}
+
+fn taau_for(taken: u64, requested: u32) -> bool {
+    if taken == NOT_TAKEN { requested == OWN } else { upscaler_of(taken) == OWN }
 }
 
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
@@ -384,8 +389,8 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
-    // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    // DLAA and FSR Native AA use the exact output rectangle, including 1080-line modes.
+    let unit = if matches!(backend, DLSS | FSR) && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -2035,6 +2040,20 @@ mod tests {
     }
 
     #[test]
+    fn fsr_native_preserves_the_output_only_at_exact_scale() {
+        let render = |console, scale| {
+            let scale = resolved_scale(scale, console, FSR, Some((1920, 1080)));
+            scaled_size(1920, 1080, scale, FSR)
+        };
+        assert_eq!(render(Console::SeriesX, 1.0), (1920, 1080));
+        assert_eq!(render(Console::SeriesX, 1.0_f32.next_down()), (1920, 1072));
+        assert_eq!(render(Console::SeriesX, 0.77), (1472, 832));
+        assert_eq!(render(Console::SeriesX, QUALITY), (1280, 720));
+        assert_eq!(render(Console::SeriesS, 1.0), (1280, 720));
+        assert_eq!(scaled_size(1920, 1080, 1.0, XESS), (1920, 1072));
+    }
+
+    #[test]
     fn scaled_reflection_buffers_have_no_partial_tiles() {
         assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
         assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
@@ -2092,6 +2111,20 @@ mod tests {
         for budget in [None, Some((1280, 800))] {
             let request = feature_request(Console::SeriesS, budget, output, output, output, false);
             assert_eq!(request.quality, 2);
+        }
+    }
+
+    #[test]
+    fn taau_blocks_frame_generation_only_while_selected() {
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        assert!(super::taau_for(super::NOT_TAKEN, OWN));
+        assert!(!super::taau_for(super::NOT_TAKEN, super::DEFAULT));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(super::NOT_TAKEN, backend));
+            // Neither direction of a pending F10 change takes effect early.
+            assert!(!super::taau_for(selected(backend), OWN));
+            assert!(super::taau_for(selected(OWN), backend));
+            assert!(!super::taau_for(selected(backend), backend));
         }
     }
 
