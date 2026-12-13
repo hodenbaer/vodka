@@ -726,15 +726,29 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
     // title's, `crate::list::thin`.)
     let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
+    if record_pending(&mut pending, key, inputs) {
+        UNSUBMITTED.fetch_add(1, Relaxed);
+    }
+    PENDING_ANY.store(true, Relaxed);
+}
+
+/// Return whether a different list had to be evicted.
+fn record_pending<T>(pending: &mut Vec<(usize, T)>, key: usize, inputs: T) -> bool {
     // A list recorded again without having been submitted, and lists the
     // title threw away.
     pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
+    let full = pending.len() >= 8;
+    if full {
         pending.remove(0);
-        UNSUBMITTED.fetch_add(1, Relaxed);
     }
     pending.push((key, inputs));
-    PENDING_ANY.store(true, Relaxed);
+    full
+}
+
+/// No entry leaves the submitted slot alone. An entry containing None clears it.
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, key: usize) -> Option<T> {
+    let i = pending.iter().position(|(k, _)| *k == key)?;
+    Some(pending.remove(i).1)
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -746,8 +760,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             if let Some(inputs) = &mut inputs {
@@ -970,6 +983,27 @@ enum Shown {
     Kept,
 }
 
+/// Space pictures from the first Present call. Capture and generation can
+/// already have taken more than half a frame by then (#1144, #1191).
+fn schedule_remaining(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    started: Instant,
+    first_present: Option<Instant>,
+    interval: Duration,
+    each: u32,
+) {
+    let Some(first) = first_present else {
+        // No intermediate picture was submitted. The original is due now.
+        waiting.push_back((started, Shown::Kept));
+        return;
+    };
+    let step = interval / (each + 1);
+    for k in 1..each {
+        waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+    }
+    waiting.push_back((first + step * each, Shown::Kept));
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1103,8 +1137,8 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> Option<Instant> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1114,7 +1148,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = back.ok()?;
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1157,17 +1191,18 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
+        ran.then(|| self.present())
     }
 
-    fn present(&self) {
+    fn present(&self) -> Instant {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
+        // A blocking Present already consumes part of the interval.
+        let at = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
         PRESENTED.fetch_add(1, Relaxed);
+        at
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1615,12 +1650,8 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let first = p.show(host, Shown::Generated(0));
+    schedule_remaining(&mut p.waiting, now, first, p.interval, each);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2188,6 +2219,70 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{Duration, Instant, Shown, VecDeque, schedule_remaining};
+    use super::{record_pending, take_pending};
+
+    #[test]
+    fn a_missed_upscale_clears_only_the_list_that_reaches_submission() {
+        let mut pending = Vec::new();
+        record_pending(&mut pending, 1, Some(41));
+        record_pending(&mut pending, 2, Some(42));
+        record_pending(&mut pending, 1, None);
+        assert_eq!(take_pending(&mut pending, 3), None);
+        assert_eq!(take_pending(&mut pending, 2), Some(Some(42)));
+        assert_eq!(take_pending(&mut pending, 1), Some(None));
+        assert_eq!(take_pending(&mut pending, 1), None);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn retrying_a_missed_upscale_in_a_full_queue_keeps_other_lists() {
+        let mut pending = Vec::new();
+        for key in 0..8 {
+            assert!(!record_pending(&mut pending, key, Some(key)));
+        }
+        assert!(!record_pending(&mut pending, 7, None));
+        assert!(!record_pending(&mut pending, 7, Some(77)));
+        assert_eq!(take_pending(&mut pending, 7), Some(Some(77)));
+        for key in 0..7 {
+            assert_eq!(take_pending(&mut pending, key), Some(Some(key)));
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn fsr_spacing_starts_when_the_first_present_is_submitted() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(32);
+        for preparation_ms in [0, 5, 23] {
+            let first = start + Duration::from_millis(preparation_ms);
+            let mut queue = VecDeque::new();
+            schedule_remaining(&mut queue, start, Some(first), interval, 1);
+            let (due, shown) = queue.pop_front().unwrap();
+            assert_eq!(due.saturating_duration_since(first), Duration::from_millis(16));
+            assert!(shown == Shown::Kept && queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn fsr_later_pictures_share_the_first_present_deadline_origin() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(6);
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3);
+        for (ms, picture) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
+            assert!(queue.pop_front() == Some((first + Duration::from_millis(ms), picture)));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fsr_never_waits_for_a_generated_picture_that_was_not_submitted() {
+        let start = Instant::now();
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, None, Duration::from_millis(32), 1);
+        assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
