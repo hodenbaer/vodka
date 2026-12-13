@@ -2189,6 +2189,13 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if std::env::var("LARP_SHADOW_LANE_PAIRS").is_ok_and(|v| v.trim() == "1") {
+                let enabled = larp_shader::emit::enable_shadow_lane_pairs(
+                    on_wine(), o1.WaveOps.as_bool(), o1.WaveLaneCountMin,
+                    |hash, paired| tracing::info!(hash = format_args!("{hash:016x}"), paired, "tiled cascade shadow translation"),
+                );
+                tracing::info!(enabled, "LARP_SHADOW_LANE_PAIRS: trial requires native NVIDIA with fixed Wave32");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -4738,9 +4745,56 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. If the first
+/// flight blocks the line, return its queue and fence to wait on.
+fn landable(
+    line: impl IntoIterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Result<usize, (usize, u64)> {
+    let mut n = 0;
+    for fence in line {
+        if let Some((queue, target)) = fence
+            && target > completed[queue]
+        {
+            if n == 0 {
+                return Err((queue, target));
+            }
+            break;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    #[test]
+    fn relay_keeps_writes_and_signals_behind_their_flight_across_queues() {
+        let line = [Some((1, 8)), None, None, Some((0, 3)), None, Some((1, 9))];
+        assert_eq!(landable(line, [3, 7]), Err((1, 8)));
+        assert_eq!(landable(line, [2, 9]), Ok(3));
+        assert_eq!(landable(line, [3, 8]), Ok(5));
+        assert_eq!(landable(line, [3, 9]), Ok(line.len()));
+        assert_eq!(landable([None, Some((0, 3))], [2, 9]), Ok(1));
+        assert_eq!(landable([None, None], [0, 0]), Ok(2));
+        assert_eq!(landable([], [0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn relay_stops_reading_at_the_first_unfinished_flight() {
+        for ready in [0, 3, 31] {
+            let mut visited = 0;
+            let line = (1..=32).map(|target| {
+                visited += 1;
+                Some((0, target))
+            });
+            let result = landable(line, [ready, 0]);
+            assert_eq!(result, if ready == 0 { Err((0, 1)) } else { Ok(ready as usize) });
+            assert_eq!(visited, ready + 1);
+        }
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6794,21 +6848,18 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Under the line lock, read only through the first blocked
+                // flight against one completion sample per queue.
+                let fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match landable(fences, completed) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -15414,7 +15465,9 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        // Keep the usual HUD planes inline and pass the same slice to frame
+        // generation and to the direct compositing path, in presentation order.
+        let over: smallvec::SmallVec<[crate::dlssfg::Over<'_>; 4]> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -15426,7 +15479,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
@@ -15437,7 +15490,11 @@ impl Host {
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?size,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                    over = ?over.iter().map(|plane| {
+                        // SAFETY: the presented planes stay live through this call.
+                        let d = unsafe { plane.0.texture.GetDesc() };
+                        (d.Width, d.Height)
+                    }).collect::<Vec<_>>(),
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -15517,10 +15574,9 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &over, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
