@@ -231,6 +231,15 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },
   {
+    key: 'shaderWorkers',
+    label: 'Shader and pipeline threads',
+    description: 'Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.',
+    control: 'integer',
+    min: 1,
+    max: 8,
+    placeholder: 'Auto',
+  },
+  {
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
     description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
@@ -506,6 +515,7 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
+  'shaderWorkers',
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
@@ -732,7 +742,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
   const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
-  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
+  const unit = (backend === 'dlss' || backend === 'fsr') && scale === 1 ? 1 : 16
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
   ).join('×')
