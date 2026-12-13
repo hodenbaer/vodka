@@ -394,6 +394,8 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Unsubmitted commands retained per idle queue after a normal submit.
+const SUBMIT_KEEP_BYTES: usize = 16 << 10;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -484,7 +486,7 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// RAM shared with pipeline compilation, staging and per-worker decode
 /// buffers limits the default worker pool. Explicit worker overrides
-/// still take precedence. Workers run at normal priority for streaming.
+/// still take precedence. Workers run at normal priority by default.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -502,7 +504,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Keep normal
-// priority for audio and streaming progress, and leave dedicated E-core
+// priority by default for audio and streaming progress, and leave dedicated E-core
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
 // host kept the camera transition smooth even on the initial cache miss.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
@@ -513,6 +515,13 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     } else {
         base
     }
+}
+
+/// #1276. A busy host can preempt decompression while the title waits
+/// for a batch. Let the player match translator scheduling independently
+/// of how many workers are running. Unknown settings stay at normal.
+fn storage_boost(asked: Option<&str>, translators_boosted: bool) -> bool {
+    translators_boosted && asked.is_some_and(|s| s.trim().eq_ignore_ascii_case("translator"))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -554,15 +563,23 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
+        let boost = storage_boost(
+            std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
+            larp_gpu::list::translator_boosted(),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, boost))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        if boost {
+            tracing::info!(workers = started, "dstorage: requesting above-normal worker priority to match translators");
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -595,17 +612,20 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, boost: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = if boost { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: only this worker's pseudo-handle. Even the opt-in stays
+        // below the audio workers' highest or time-critical priority.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 && boost {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "dstorage: could not raise worker priority");
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -760,10 +780,11 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
-        let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+    fn submit(&mut self, id: u64) -> Submission {
+        let Some(lane) = self.lanes.get(&id).filter(|lane| !lane.unsubmitted.is_empty()) else {
+            return Submission::default();
         };
+        let class = lane.class;
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
         if !self
@@ -773,14 +794,14 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
-        let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
-        };
+        let lane = self.lanes.get_mut(&id).expect("the queue still exists under the scheduler lock");
+        let entries = lane.entries();
+        let reads = lane.reads.len();
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -791,8 +812,35 @@ impl Lanes {
                 }
             }
         }
+        // A queue normally submits groups of similar size. Retain the
+        // allocation under that workload, but release one-off large bursts.
+        if lane.unsubmitted.capacity() > SUBMIT_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
+        }
         lane.flush();
+        let submitted = Submission {
+            new_reads: lane.reads.len() > reads,
+            freed_entries: lane.entries() < entries,
+        };
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        submitted
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Submission {
+    new_reads: bool,
+    freed_entries: bool,
+}
+
+impl Submission {
+    fn notify(self, scheduler: &Scheduler) {
+        if self.new_reads {
+            scheduler.work.notify_all();
+        }
+        if self.freed_entries {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1122,8 +1170,7 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            lanes.submit(id).notify(scheduler);
             continue;
         }
         lanes = scheduler
@@ -1149,11 +1196,11 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    // Workers recheck the lane predicate under this lock. Release it first
-    // so a woken worker can start a read without contending with Submit.
+    let submitted = lanes.submit(id);
+    // Workers and waiting producers recheck their predicates under this lock.
+    // Release it before waking either group.
     drop(lanes);
-    scheduler.work.notify_all();
+    submitted.notify(scheduler);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1650,6 +1697,15 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    #[test]
+    fn storage_priority_matches_translators_only_when_explicitly_requested() {
+        for asked in [None, Some(""), Some("normal"), Some("0"), Some("highest"), Some("typo")] {
+            assert!(!storage_boost(asked, true));
+        }
+        assert!(!storage_boost(Some("translator"), false));
+        assert!(storage_boost(Some(" Translator "), true));
+    }
+
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.
     #[test]
@@ -1663,6 +1719,34 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn only_a_read_submission_wakes_readers_and_ready_statuses_free_capacity() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 4));
+        assert_eq!(lanes.submit(1), Submission::default());
+
+        let array = Instance::create(
+            Object::new("dstorage test status", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        ).cast::<Instance<StatusArray>>();
+        // Retain a test reference after the status entry releases its own.
+        add_ref_instance::<StatusArray>(array);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        assert_eq!(lanes.submit(1), Submission { new_reads: false, freed_entries: true });
+        // SAFETY: the test still holds a reference and owns the sole status slot.
+        assert_eq!(unsafe { &*array }.state.entries[0].load(Ordering::Acquire), S_OK);
+        release(array);
+
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(4096, ZLIB)), None));
+        assert_eq!(lanes.submit(1), Submission { new_reads: true, freed_entries: false });
+        assert!(lanes.start().is_some());
     }
 
     #[test]
@@ -1729,6 +1813,33 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn submitting_reuses_small_command_storage_and_releases_large_reservations() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let pending = &mut lanes.lanes.get_mut(&1).unwrap().unsubmitted;
+        pending.reserve(4);
+        let capacity = pending.capacity();
+        assert!(capacity * size_of::<Command>() <= SUBMIT_KEEP_BYTES);
+        let storage = pending.as_ptr();
+
+        for size in [4096, 8192] {
+            push_read(&mut lanes, 1, size);
+            let pending = &lanes.lanes[&1].unsubmitted;
+            assert!(pending.is_empty());
+            assert_eq!(pending.capacity(), capacity);
+            assert_eq!(pending.as_ptr(), storage);
+        }
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.reserve(SUBMIT_KEEP_BYTES / size_of::<Command>() + 1);
+        push_read(&mut lanes, 1, 16_384);
+        let lane = &lanes.lanes[&1];
+        assert_eq!(lane.unsubmitted.capacity(), 0);
+        assert_eq!(
+            lane.reads.iter().map(|(_, r, ..)| r.source_size).collect::<Vec<_>>(),
+            [4096, 8192, 16_384]
+        );
     }
 
     #[test]
