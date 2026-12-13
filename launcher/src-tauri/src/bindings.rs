@@ -107,6 +107,7 @@ pub struct Bindings {
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
     pub native_actions: bool,
+    pub auto_pad_layout: bool,
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
     pub keys: BTreeMap<String, Vec<String>>,
@@ -174,6 +175,7 @@ impl Default for Bindings {
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
             native_actions: true,
+            auto_pad_layout: true,
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
             keys,
@@ -412,6 +414,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
+        auto_pad_layout: defaults.auto_pad_layout,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "tap".to_owned(),
         keys: ACTION_KEYS
@@ -491,6 +494,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
+            b.auto_pad_layout = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AutoPadLayout"))?;
             continue;
         }
         if key.eq_ignore_ascii_case("NativeActions") || key.eq_ignore_ascii_case("native_actions") {
@@ -650,6 +658,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
+    out.push_str(&format!("AutoPadLayout = {}\n", u8::from(b.auto_pad_layout)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
 
     let write_action = |out: &mut String, action: &str, write_none: bool| {
@@ -730,18 +739,34 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
 }
 
 pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
+    save_checked(path, bindings, None)
+}
+
+pub fn save_checked(
+    path: &Path,
+    bindings: Bindings,
+    expected: Option<&Bindings>,
+) -> Result<BindingsPayload> {
     let mut clean = validate_and_normalize(bindings)?;
     // Preserve sections and unknown assignments from disk without exposing
     // arbitrary INI lines as writable fields in the frontend payload.
     let mut extras = String::new();
     let original = settings::read_optional(path)?;
+    let mut on_disk = parse_with_extras(&original, |line| {
+        extras.push_str(line);
+        extras.push('\n');
+    })?;
+    // F10 can change any binding while the launcher is open. Compare only
+    // editor-owned fields, preserving the switch and extra lines from disk.
     if !original.is_empty() {
-        let on_disk = parse_with_extras(&original, |line| {
-            extras.push_str(line);
-            extras.push('\n');
-        })?;
-        // The user may have edited the switch while the Keybinds tab was open.
         clean.enabled = on_disk.enabled;
+    }
+    if let Some(expected) = expected {
+        on_disk.enabled = expected.enabled;
+        ensure!(
+            &on_disk == expected,
+            "bindings.ini changed outside the launcher. Your changes were not saved. Reload the file and try again."
+        );
     }
     write_bindings(path, clean, &extras)
 }
@@ -799,6 +824,58 @@ mod tests {
         assert!(text.contains("Enabled = 1"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
+    }
+
+    #[test]
+    fn stale_launcher_edit_keeps_live_controls_until_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let initial = load(&path).unwrap().bindings;
+        let mut edited = initial.clone();
+        edited.sensitivity = 0.21;
+        let live = "A = Enter\nRB = Q, Mouse4\nAimSensitivity = 0.002\n";
+        fs::write(&path, live).unwrap();
+        let err = save_checked(&path, edited, Some(&initial)).unwrap_err();
+        assert!(err.to_string().contains("changed outside the launcher"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), live);
+
+        let reloaded = load(&path).unwrap().bindings;
+        let mut retry = reloaded.clone();
+        retry.sensitivity = 0.21;
+        let saved = save_checked(&path, retry, Some(&reloaded)).unwrap();
+        assert_eq!(saved, load(&path).unwrap());
+        assert_eq!(saved.bindings.keys["RB"], ["Q", "Mouse4"]);
+        assert_eq!(saved.bindings.keys["Focus"], ["CapsLock"]);
+        assert_eq!(saved.bindings.aim_sensitivity, 0.002);
+        assert_eq!(saved.bindings.sensitivity, 0.21);
+
+        // A later in-game edit to a single scalar is also a conflict.
+        let mut live = saved.bindings.clone();
+        live.invert_y = !live.invert_y;
+        fs::write(&path, format_ini(&live)).unwrap();
+        assert!(save_checked(&path, saved.bindings.clone(), Some(&saved.bindings)).is_err());
+        assert_eq!(load(&path).unwrap().bindings, live);
+    }
+
+    #[test]
+    fn checked_edits_accept_new_defaults_and_preserve_unowned_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let initial = load(&path).unwrap().bindings;
+        let mut first = initial.clone();
+        first.keys.insert("A".into(), vec!["Enter".into()]);
+        let saved = save_checked(&path, first, Some(&initial)).unwrap();
+
+        let mut disk = saved.bindings.clone();
+        disk.enabled = false;
+        fs::write(&path, format_ini(&disk) + "[Extension]\nCustomValue = 7\n").unwrap();
+        let mut next = saved.bindings.clone();
+        next.invert_y = true;
+        let updated = save_checked(&path, next, Some(&saved.bindings)).unwrap();
+        assert!(!updated.bindings.enabled);
+        assert!(updated.bindings.invert_y);
+        assert!(fs::read_to_string(&path).unwrap().contains("[Extension]\nCustomValue = 7"));
+        assert_eq!(updated, load(&path).unwrap());
     }
 
     #[test]
@@ -916,6 +993,33 @@ mod tests {
         }
         // An explicit choice is honoured, shared key included.
         assert_eq!(parse("RB = Mouse4\nFocus = Mouse4").unwrap().keys["Focus"], ["Mouse4"]);
+    }
+
+    #[test]
+    fn auto_pad_layout_round_trips_between_ini_and_launcher_without_changing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keys = "LS = Shift\nA = Space, Enter\nB = Ctrl, Backspace\nX = R, X\n";
+        fs::write(&path, keys).unwrap();
+        let initial = load(&path).unwrap().bindings;
+        let mut ui = serde_json::to_value(&initial).unwrap();
+        assert_eq!(ui["autoPadLayout"], true);
+        ui["autoPadLayout"] = false.into();
+        let edited = serde_json::from_value(ui).unwrap();
+        let saved = save_checked(&path, edited, Some(&initial)).unwrap();
+        assert_eq!(saved.bindings.keys, initial.keys);
+        assert_eq!(saved, load(&path).unwrap());
+        assert!(fs::read_to_string(&path).unwrap().contains("\nAutoPadLayout = 0\n"));
+
+        fs::write(&path, format!("auto_pad_layout = Off\n{keys}")).unwrap();
+        let alias = load(&path).unwrap().bindings;
+        assert_eq!(alias, saved.bindings);
+        save_checked(&path, initial.clone(), Some(&alias)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\nAutoPadLayout = 1\n"));
+        assert!(!text.contains("auto_pad_layout"));
+        assert_eq!(load(&path).unwrap().bindings, initial);
+        assert!(parse("AutoPadLayout = invalid").is_err());
     }
 
     #[test]
@@ -1118,8 +1222,10 @@ mod tests {
             sensitivity: 0.2,
             ..Bindings::default()
         };
-        let saved =
-            write_resolved(none, &game, &data, &base, |path| save(path, edited.clone())).unwrap();
+        let saved = write_resolved(none, &game, &data, &base, |path| {
+            save_checked(path, edited.clone(), Some(&Bindings::default()))
+        })
+        .unwrap();
         assert_eq!(saved.path, in_data);
         assert!(saved.exists);
         assert_eq!(load(&in_data).unwrap().bindings.sensitivity, 0.2);
