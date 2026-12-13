@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import {
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
+  isBinarySwitchDef, titleSwitchOff,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -21,6 +22,7 @@ registerHooks({
 const { backendText } = await import('../src/backend-text.ts')
 const { esc, renderChoices, renderSwitch } = await import('../src/ui.ts')
 const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
+const gpuDetailsOff = 'GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.'
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
@@ -57,6 +59,15 @@ test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['fsr', 'xess', 'off']) assert.ok(!allowsNative('series-s', '1280x720', mode, true))
   assert.ok(!allowsNative('series-s', '1280x720', 'default', false))
   assert.ok(allowsNative('series-x', '3840x2160', 'dlss', true))
+})
+
+test('FSR preview keeps exact Native AA dimensions only on Series X', () => {
+  for (const backend of ['fsr', 'default']) {
+    assert.equal(renderDimensions('series-x', '1920x1080', 'native', backend, false), '1920×1080')
+    assert.equal(renderDimensions('series-s', '1920x1080', 'native', backend, false), '1280×720')
+  }
+  assert.equal(renderDimensions('series-x', '1920x1080', 'ultra quality', 'fsr', true), '1472×832')
+  assert.equal(renderDimensions('series-x', '1920x1080', 'native', 'xess', true), '1920×1072')
 })
 
 test('DLSS preview follows the output resolution on both profiles', () => {
@@ -141,6 +152,50 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
+test('HDR UI brightness has its own localized selector with Auto (150) and explicit nit values', async () => {
+  const key = 'hdr_paper_white'
+  const label = 'HDR UI brightness'
+  const description = 'Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.'
+  const choices = ['80', '100', '120', '150', '180', '203', '250', '300', '350', '400', '450', '500']
+  const def = { key, label, description, choices, defaultDetail: '150', launchOnly: false, advanced: false }
+  assert.equal(graphicsTabFields.filter(k => k === key).length, 1)
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('hdr') + 1], key)
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  for (const text of [key, label, description]) assert.ok(settings.includes(JSON.stringify(text)), text)
+
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'displayChoice', 'isTitleModified', 'settingValue', 'formatChoiceLabel']
+  const declarations = main.statements.filter(node =>
+    (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText() === 'TITLE_CASE')) ||
+    (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)))
+  const state = {
+    config: { launch: {} }, values: { hdr: 'off' }, pendingSettingWrites: {}, isNvidiaGpu: () => false,
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, isBinarySwitchDef, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(ts.transpileModule(declarations.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(label), label, code)
+      assert.notEqual(t(description), description, code)
+    }
+    for (const selected of ['default', '150', '203', '500']) {
+      state.values[key] = selected
+      const html = state.renderTitleSettingRow(def)
+      assert.ok(html.includes(esc(t(label))) && html.includes(esc(t(description))), code)
+      assert.match(html, /<select [^>]*data-setting="hdr_paper_white">/)
+      const options = [...html.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)<\/option>/g)]
+      assert.deepEqual(options.map(([, value]) => value), ['default', ...choices], code)
+      assert.equal(options[0][3], esc(t('Auto ({0})', '150')), code)
+      assert.deepEqual(options.filter(option => option[2]).map(option => option[1]), [selected], code)
+      assert.equal(state.values.hdr, 'off')
+    }
+  }
+})
+
 test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
   assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
   assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
@@ -148,6 +203,42 @@ test('Graphics groups the F9 size with its switch and translates both the label 
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+  }
+})
+
+test('PC Setup localizes independent GPU warnings while keeping the device name', async () => {
+  const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  const dxr = 'This GPU lacks DXR 1.1. Some surfaces may appear dark.'
+  const radeon = 'AMD Radeon (Experimental)'
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(warning)))
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(dxr)))
+  const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog[warning]?.trim(), code)
+    assert.ok(catalog[dxr]?.trim(), code)
+    for (const notes of [[warning], [dxr], [warning, dxr], [radeon, dxr]]) {
+      assert.equal(backendText(adapter + notes.join(' · ')), adapter + notes.map(note => catalog[note]).join(' · '), code)
+    }
+  }
+})
+
+test('Graphics exposes one localized water reflection switch and names the inherited override', async () => {
+  const field = launchFields.find(f => f.key === 'waterResolve')
+  assert.equal(field.control, 'toggle')
+  assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(field.label), field.label, code)
+      assert.notEqual(t(field.description), field.description, code)
+    }
+    assert.ok(t(field.description).includes('LARP_WATER_RESOLVE'), code)
+    const html = renderSwitch('option', field.key, field.label, false)
+    assert.ok(html.includes('aria-label="' + esc(t(field.label)) + '"'), code)
+    assert.match(html, /data-option="waterResolve"/)
+    assert.doesNotMatch(html, / checked/)
   }
 })
 
@@ -162,6 +253,37 @@ test('shader preparation modes are available in Advanced and use translated labe
     assert.ok(labels.every(label => label?.trim()), code)
     assert.equal(new Set(labels).size, 3, code)
     assert.ok(catalog['Balanced requires a newer vodka.exe. Update or choose Fast or Full.']?.includes('vodka.exe'), code)
+  }
+})
+
+test('shader threads use a localized optional number, independent of rendering threads', async () => {
+  const field = launchFields.find(f => f.key === 'shaderWorkers')
+  assert.equal(advancedEngineFields.filter(key => key === field.key).length, 1)
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput']
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { shaderWorkers: null, subrenderWorkers: 6 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields,
+    t, esc, tx: (...args) => esc(t(...args)), icons: {},
+    HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+    setLaunchOptionValue(key, value) { config.launch[key] = value },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const input = Object.assign(new state.HTMLInputElement(), { type: 'number', reportValidity: () => true })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderLaunchFieldRow(field)
+    assert.match(html, /type="number" data-option="shaderWorkers"\s+value=""\s+min="1"\s+max="8"\s+step="1"/)
+    assert.ok(html.includes('placeholder="' + esc(t('Auto')) + '"'), code)
+    for (const n of [1, 8, null]) {
+      input.value = n == null ? '' : String(n)
+      input.valueAsNumber = n ?? NaN
+      state.handleLaunchInput(input, field.key)
+      assert.deepEqual(config.launch, { shaderWorkers: n, subrenderWorkers: 6 })
+    }
   }
 })
 
@@ -256,7 +378,7 @@ function requiredMessages() {
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
-  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import']
+  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import', 'bindings', 'config']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
@@ -266,8 +388,14 @@ function requiredMessages() {
     "Installing verified files",
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
+    "Choose 1 to 8 shader threads or leave blank for Auto.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
+    "bindings.ini changed outside the launcher. Your changes were not saved. Reload the file and try again.",
+    "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.",
+    "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.",
+    "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.",
+    gpuDetailsOff,
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
   ]) {
@@ -287,6 +415,8 @@ function requiredMessages() {
 }
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
+  const breakpoints = [...read('../src-tauri/src/process.rs').matchAll(/"(Game breakpoint at [^"]+)"/g)]
+    .map(match => match[1])
   const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = ['refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'selectTab', 'refreshRuntimes', 'pickPath', 'wireEvents']
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -352,11 +482,26 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.notEqual(t('Open Runtimes'), 'Open Runtimes')
     assert.equal(show('gameBuild'), 'notice-pick-game')
     assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    assert.equal(show('gameImage'), 'notice-pick-game')
+    assert.match(host.innerHTML, /998/)
+    assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    for (const [site, expected] of [
+      ['+0x19f4f58', ['open-logs']],
+      ['+0x56a2afd', ['notice-open-graphics', 'open-logs']],
+    ]) {
+      const message = breakpoints.find(text => text.includes(site))
+      assert.ok(message, site)
+      const { text, actions } = state.refineFailureNotice({ message })
+      assert.deepEqual(Array.from(actions, item => item.action), expected)
+      assert.notEqual(backendText(text), message)
+      assert.ok(backendText(text).includes(site))
+      assert.ok(backendText(text).includes('0x80000003'))
+    }
   }
   assert.deepEqual(calls, [])
   state.wireEvents()
   for (const key of [null, 'Enter', ' ']) {
-    for (const failure of ['agility', 'gameBuild']) {
+    for (const failure of ['agility', 'gameBuild', 'gameImage']) {
       state.tab = 'Settings'
       state.capturingBind = { action: 'jump', index: 0 }
       canvas.scrollTop = 800
@@ -414,6 +559,55 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.equal(result.text, message)
     assert.ok(result.actions.every(a => !['notice-open-runtimes', 'notice-pick-game'].includes(a.action)))
   }
+})
+
+test('a GPU removal without diagnostics links to the existing switch without enabling it', async () => {
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ['refineFailureNotice', 'runAction', 'selectTab'].includes(node.name?.text))
+  const filter = { value: 'unrelated' }
+  const switchId = 'option-gpuCrashDiagnostics'
+  assert.ok(advancedEngineFields.includes('gpuCrashDiagnostics'))
+  assert.ok(renderSwitch('option', 'gpuCrashDiagnostics', 'GPU crash details', false).includes('id="' + switchId + '"'))
+  let focused = 0
+  const option = { checked: false, focus() { focused++ }, closest() {} }
+  const state = {
+    t, tab: 'Play', settingsTab: 'game', search: filter.value, capturingBind: null, notice: undefined,
+    setupChecks: [{ title: 'GPU', fix: true }], isBulkSetupFix: () => true,
+    drawSettingsTabContent() {}, renderPane() {}, refreshSettings() {},
+    el(id) {
+      if (state.tab !== 'Settings' || state.settingsTab !== 'advanced') return
+      if (id === 'setting-search') return filter
+      if (id === switchId && !state.search) return option
+    },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const notice = message => state.refineFailureNotice({ message, startupError: null })
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const { text, actions } = notice(gpuDetailsOff)
+    assert.deepEqual(Array.from(actions, a => a.action), ['notice-open-gpu-diagnostics', 'notice-open-setup', 'open-logs'])
+    assert.notEqual(backendText(text), gpuDetailsOff)
+    assert.match(backendText(text), /0x887A0005/)
+    assert.match(backendText(text), /launcher\.log/)
+  }
+  for (const raw of ['GPU failure (0x887A0005). Check the driver.', 'internal VODKA error: ' + gpuDetailsOff]) {
+    assert.ok(notice(raw).actions.every(a => a.action !== 'notice-open-gpu-diagnostics'))
+  }
+  state.setupChecks = []
+  const { actions } = notice(gpuDetailsOff)
+  assert.deepEqual(Array.from(actions, a => a.action), ['notice-open-gpu-diagnostics', 'open-logs'])
+  await state.runAction(actions[0].action)
+  assert.equal(focused, 1)
+  state.capturingBind = { action: 'jump' }
+  state.search = 'unrelated'
+  await state.runAction(actions[0].action)
+  assert.equal(focused, 2)
+  assert.equal(filter.value, '')
+  assert.equal(state.capturingBind, null)
+  assert.equal(option.checked, false)
 })
 
 test('save import results and option changes render localized, escaped labels', async () => {

@@ -93,6 +93,7 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
+    pub shader_workers: Option<u8>,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
@@ -103,6 +104,7 @@ pub struct LaunchOptions {
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
+    pub water_resolve: bool,
     pub gpu_crash_diagnostics: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
@@ -133,6 +135,7 @@ impl Default for LaunchOptions {
             subrender_workers: 8,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
+            shader_workers: None,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -143,6 +146,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: false,
+            water_resolve: false,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
@@ -388,6 +392,10 @@ impl Config {
             "Choose a supported shader preparation mode"
         );
         ensure!(
+            options.shader_workers.is_none_or(|n| (1..=8).contains(&n)),
+            "Choose 1 to 8 shader threads or leave blank for Auto."
+        );
+        ensure!(
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
         );
@@ -611,6 +619,40 @@ mod tests {
         }
         config.launch.prepare_mode = "unsupported".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn water_resolve_is_opt_in_for_new_and_existing_settings() {
+        assert!(!LaunchOptions::default().water_resolve);
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"weatherFix":true}}"#).unwrap();
+        assert!(!config.launch.water_resolve);
+        for enabled in [true, false] {
+            config.launch.water_resolve = enabled;
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["waterResolve"], enabled);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.water_resolve, enabled);
+            assert!(restored.launch.weather_fix);
+        }
+    }
+
+    #[test]
+    fn shader_workers_default_to_auto_and_only_allow_one_to_eight() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":6}}"#).unwrap();
+        assert_eq!(config.launch.shader_workers, None);
+        for workers in [Some(1), Some(5), Some(8), None] {
+            config.launch.shader_workers = workers;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["shaderWorkers"], serde_json::json!(workers));
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.shader_workers, workers);
+            assert_eq!(restored.launch.subrender_workers, 6);
+        }
+        for n in [0, 9, 255] {
+            config.launch.shader_workers = Some(n);
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

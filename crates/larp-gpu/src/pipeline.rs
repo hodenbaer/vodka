@@ -231,6 +231,20 @@ impl Translated {
 }
 
 impl Shader {
+    /// Only this compute container can use the full-size water dispatch.
+    /// Check its actual code once, including on replay. The shared table
+    /// above interns by full hash, so a short hash alone cannot reuse a hit.
+    pub(crate) fn water_resolve(self: &Arc<Self>) -> bool {
+        if self.hash != "9a33a94e28209a2f" || self.stage != "compute" {
+            return false;
+        }
+        static VERIFIED: OnceLock<Option<Arc<Shader>>> = OnceLock::new();
+        VERIFIED
+            .get_or_init(|| larp_shader::emit::water_resolve_for(&self.container).then(|| Arc::clone(self)))
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, self))
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -1254,19 +1268,22 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     // Take the union of shaders from *uncovered* draws. A shared shader is
     // still useful if even one of its previously used pipelines is missing.
     let mut needed = std::collections::HashSet::new();
-    for item in created::list() {
-        let key = item.key();
-        if !drawn.contains(&key) {
-            continue;
+    created::visit_keys(&created::list(), |item, key, _| {
+        if !drawn.contains(key) {
+            return;
         }
         if manifest::mode() == manifest::Mode::On
-            && let Some(name) = manifest::expected(&key)
+            && let Some(name) = manifest::expected(key)
             && blobs::valid_payload(&name)
         {
-            continue;
+            return;
         }
-        needed.extend(item.shaders.into_iter().map(|(_, hash)| hash));
-    }
+        for (_, hash) in &item.shaders {
+            if !needed.contains(hash) {
+                needed.insert(hash.clone());
+            }
+        }
+    });
     needed
 }
 
