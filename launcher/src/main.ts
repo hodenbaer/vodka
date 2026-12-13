@@ -469,9 +469,11 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
-  if (startupError === 'gameBuild') {
+  if (startupError === 'gameBuild' || startupError === 'gameImage') {
     return {
-      text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
+      text: startupError === 'gameImage'
+        ? 'Windows could not load the game image (error 998). Check that the selected folder contains the original game_scarlett_master.exe.'
+        : 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
       actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
     }
   }
@@ -1189,7 +1191,7 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  if (!isNvidiaGpu() || settingValue('upscaler') === 'off') return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -1246,6 +1248,7 @@ function renderMfgBannerOnPlay(): string {
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
+  if (up === 'off') return ''
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const gen = settingValue('frame_generator')
@@ -1270,6 +1273,21 @@ function renderXessBannerOnPlay(): string {
         </button>
       </div>
     </div>`
+}
+
+// The game's TAAU path never submits depth and motion vectors to the
+// frame generator (#1175). Keep the selected multiplier for later use.
+function frameGenerationHint(): string {
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') {
+    if (settingValue('upscaler') === 'off') {
+      return t('Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.')
+    }
+    const gen = settingValue('frame_generator')
+    if (gen === 'xess' && !isIntelGpu()) return t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+    if (gen === 'fsr') return t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+  }
+  return t('Adds extra frames for smoother motion.')
 }
 
 function renderQuickGraphicsInner(): string {
@@ -1308,11 +1326,7 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+        frameGenerationHint(),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1442,7 +1456,8 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  const desc = def.key === 'frame_generation' ? frameGenerationHint()
+    : dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description
@@ -1719,7 +1734,7 @@ function renderUpscalingCallout(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked) return ''
+  if (!runtimesChecked || settingValue('upscaler') === 'off') return ''
   const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'

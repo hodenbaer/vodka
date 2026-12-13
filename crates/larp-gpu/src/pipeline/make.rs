@@ -389,6 +389,17 @@ impl Pending {
         &self.key
     }
 
+    // A retained pipeline stays in MAKING even after publishing its result.
+    // Failed compiles publish Some(None) and are also finished.
+    fn pending_state(&self) -> Option<&'static str> {
+        match self.queue_state.load(Ordering::Relaxed) {
+            QUEUED => Some("queued"),
+            REQUESTED => Some("requested"),
+            MAKING if self.made.get().is_none() => Some("making"),
+            _ => None,
+        }
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -1587,12 +1598,36 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut last = (0, 0);
+        let mut tail_since = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            // No draw need be waiting on the last few startup jobs (#1021).
+            // Look them up once per stall, even with the banner hidden.
+            if (made, waiting) != last {
+                last = (made, waiting);
+                tail_since = (1..=4).contains(&waiting).then(Instant::now);
+            } else if let Some(since) = tail_since
+                && since.elapsed() >= Duration::from_secs(30)
+                && let Ok(shared) = SHARED.try_lock()
+            {
+                let pending: Vec<_> = shared.iter().flat_map(|map| map.values())
+                    .filter_map(|p| Some((p.pending_state()?, p.clone())))
+                    .take(4)
+                    .collect();
+                drop(shared);
+                tail_since = None;
+                for (state, p) in pending {
+                    tracing::warn!(
+                        waiting, state, key = %p.key, shaders = ?p.shaders,
+                        "pipelines: no progress for 30 seconds, pipeline still pending"
+                    );
+                }
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -2074,9 +2109,10 @@ fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
-// vodka-rdna 830c64b / 66a9a94 and VGLALALA/vodka-rdna #27. The breakable-glass
-// prepass crashes amdxc64 on RX 9000, but omitting it can cause black or
-// flickering car glass on RX 6000/7000. Offline and live PSOs share this gate.
+// The breakable-glass prepass faults in amdxc64 on RX 9000 and can stall
+// the last three startup pipelines on RX 6000 (#1142, vodka-rdna #41, #47).
+// Keep it on for known RX 7000 cards to avoid black or flickering car glass.
+// Offline and live PSOs share this gate.
 static GLASS_SAFE: AtomicBool = AtomicBool::new(false);
 
 /// Called for the selected AMD adapter before starting pipeline workers.
@@ -2085,15 +2121,10 @@ pub(crate) fn set_glass_safe_device(device: u32) {
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    // Radeon RX display IDs from pciutils/pciids (vendor 1002). The surrounding
-    // range also contains USB controllers and Instinct accelerators.
+    // RDNA 3 display IDs only. Navi 33 includes 0x73F0 despite its prefix.
     matches!(
         device,
-        0x73A5 | 0x73AF | 0x73BF // Navi 21
-        | 0x73DF // Navi 22
-        | 0x73EF | 0x73FF // Navi 23
-        | 0x7424 | 0x743F // Navi 24
-        | 0x744C // Navi 31
+        0x744C // Navi 31
         | 0x747E // Navi 32
         | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
     )
@@ -2624,9 +2655,17 @@ mod tests {
     }
 
     #[test]
-    fn glass_prepass_defaults_to_known_radeon_rx_devices() {
-        for id in [0x73BF, 0x73DF, 0x73EF, 0x743F, 0x744C, 0x747E, 0x7480, 0x73F0] {
+    fn glass_prepass_defaults_to_known_rdna3_devices() {
+        for id in [0x744C, 0x747E, 0x7480, 0x7483, 0x7499, 0x749F, 0x73F0] {
             assert!(glass_safe_device(id), "{id:#06x}");
+            assert!(!larp_shader::emit::rdna2_device(id), "{id:#06x}");
+        }
+        // #1142: the RX 6650 XT (73EF) and 6900 XT (73BF) hit the same
+        // pixel shader. Preserve the opt-in for driver testing across RDNA 2.
+        for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
+            let safe = glass_safe_device(id);
+            assert!(skip_glass("cad3ecfdcdcf2a7d", true, safe, None), "{id:#06x}");
+            assert!(!skip_glass("cad3ecfdcdcf2a7d", true, safe, Some(true)), "{id:#06x}");
         }
         // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
         for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
@@ -2699,6 +2738,21 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), 0);
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(FINISHED.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[test]
+    fn stalled_tail_ignores_unqueued_released_and_failed_pipelines() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(p.pending_state(), None);
+        for (state, name) in [(QUEUED, "queued"), (REQUESTED, "requested"), (MAKING, "making")] {
+            p.queue_state.store(state, Ordering::Relaxed);
+            assert_eq!(p.pending_state(), Some(name));
+        }
+        assert!(p.release_if_unasked());
+        assert_eq!(p.pending_state(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
