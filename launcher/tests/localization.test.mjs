@@ -151,6 +151,24 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
+test('PC Setup localizes independent GPU warnings while keeping the device name', async () => {
+  const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  const dxr = 'This GPU lacks DXR 1.1. Some surfaces may appear dark.'
+  const radeon = 'AMD Radeon (Experimental)'
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(warning)))
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(dxr)))
+  const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog[warning]?.trim(), code)
+    assert.ok(catalog[dxr]?.trim(), code)
+    for (const notes of [[warning], [dxr], [warning, dxr], [radeon, dxr]]) {
+      assert.equal(backendText(adapter + notes.join(' · ')), adapter + notes.map(note => catalog[note]).join(' · '), code)
+    }
+  }
+})
+
 test('shader preparation modes are available in Advanced and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')
@@ -268,6 +286,9 @@ function requiredMessages() {
     "Stop the current operation before importing saves.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
+    "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.",
+    "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.",
+    "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
   ]) {
@@ -287,6 +308,8 @@ function requiredMessages() {
 }
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
+  const breakpoints = [...read('../src-tauri/src/process.rs').matchAll(/"(Game breakpoint at [^"]+)"/g)]
+    .map(match => match[1])
   const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = ['refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'selectTab', 'refreshRuntimes', 'pickPath', 'wireEvents']
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -352,11 +375,26 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.notEqual(t('Open Runtimes'), 'Open Runtimes')
     assert.equal(show('gameBuild'), 'notice-pick-game')
     assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    assert.equal(show('gameImage'), 'notice-pick-game')
+    assert.match(host.innerHTML, /998/)
+    assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    for (const [site, expected] of [
+      ['+0x19f4f58', ['open-logs']],
+      ['+0x56a2afd', ['notice-open-graphics', 'open-logs']],
+    ]) {
+      const message = breakpoints.find(text => text.includes(site))
+      assert.ok(message, site)
+      const { text, actions } = state.refineFailureNotice({ message })
+      assert.deepEqual(Array.from(actions, item => item.action), expected)
+      assert.notEqual(backendText(text), message)
+      assert.ok(backendText(text).includes(site))
+      assert.ok(backendText(text).includes('0x80000003'))
+    }
   }
   assert.deepEqual(calls, [])
   state.wireEvents()
   for (const key of [null, 'Enter', ' ']) {
-    for (const failure of ['agility', 'gameBuild']) {
+    for (const failure of ['agility', 'gameBuild', 'gameImage']) {
       state.tab = 'Settings'
       state.capturingBind = { action: 'jump', index: 0 }
       canvas.scrollTop = 800
