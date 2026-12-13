@@ -59,7 +59,7 @@ const PACKAGES: &[Package] = &[
         folder: "D3D12",
         source: Source::Archive {
             url: "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
-            pin: None,
+            pin: Some("70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC"),
         },
         members: &[
             Member::new(
@@ -392,6 +392,15 @@ fn status(root: &Path, package: &Package) -> Status {
     }
 }
 
+// The loader resolves D3D12SDKPath relative to vodka.exe, even when the
+// launcher runs elsewhere. Missing documentation alone cannot break device creation.
+pub fn check_agility(root: &Path) -> Result<()> {
+    let sdk = status(root, lookup("agility")?);
+    ensure!(!sdk.missing.contains(&"D3D12Core.dll"), "agility-missing");
+    ensure!(!sdk.mismatched.contains(&"D3D12Core.dll"), "agility-mismatch");
+    Ok(())
+}
+
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
@@ -664,6 +673,17 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agility_preflight_checks_the_dll_beside_the_selected_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("D3D12Core.dll"), b"wrong folder").unwrap();
+        assert_eq!(check_agility(root).unwrap_err().to_string(), "agility-missing");
+        fs::create_dir(root.join("D3D12")).unwrap();
+        fs::write(root.join("D3D12/D3D12Core.dll"), b"truncated").unwrap();
+        assert_eq!(check_agility(root).unwrap_err().to_string(), "agility-mismatch");
+    }
 
     #[test]
     fn download_errors_show_a_stable_reason_without_network_details() {

@@ -48,6 +48,23 @@ async function fixture() {
   return state
 }
 
+test('a failed D3D12 preflight offers installation or repair and clears autoplay', async () => {
+  for (const [reason, label] of [['agility-missing', 'Install'], ['agility-mismatch', 'Repair']]) {
+    const s = await fixture()
+    s.status(false)
+    s.t = text => text
+    s.invoke = async () => { throw reason }
+    let actions
+    s.setNotice = (_text, _error, buttons) => { actions = buttons }
+    await s.launchProcess('shaders')
+    assert.equal(s.starting, false)
+    assert.equal(s.playAfterShaders, undefined)
+    assert.equal(actions[0].action, 'notice-install-agility')
+    assert.equal(actions[0].label, label)
+    assert.equal(actions[1].action, 'notice-open-runtimes')
+  }
+})
+
 test('shader autoplay waits for success and pending saves and can only run once', async () => {
   const s = await fixture()
   assert.equal(s.toggle.checked, false)

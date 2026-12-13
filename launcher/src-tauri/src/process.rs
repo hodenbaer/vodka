@@ -1124,6 +1124,9 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        if kind == Kind::Play || (kind == Kind::Shaders && config.launch.prepare_mode != "fast") {
+            crate::runtimes::check_agility(&root)?;
+        }
         // A portable config may have been created on an RTX machine. Only
         // change this launch, preserving the saved choices for that PC.
         let mut config = config;

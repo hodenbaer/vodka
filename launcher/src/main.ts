@@ -463,7 +463,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
 
 function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
   const primary = actions?.[0]?.action
-  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game'
+  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game' || primary === 'notice-install-agility'
   // Keep a repeated status from replacing a focused button or scrolling again.
   if (recovery && notice?.actions?.[0]?.action === primary && notice.text === text) return
   notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
@@ -3370,6 +3370,15 @@ async function launchProcess(kind: ProcessKind, prepared?: PreparedLaunch): Prom
     if (kind === 'shaders') shaderRun = undefined
     telemetry.startedAt = null
     if (kind === 'shaders') playAfterShaders = undefined
+    if (error === 'agility-missing' || error === 'agility-mismatch') {
+      const missing = error === 'agility-missing'
+      const sdk = 'Direct3D 12 Agility SDK 1.620.2'
+      setNotice(missing ? t('Missing runtimes: {0}', sdk) : sdk + ' · ' + t('Repair required'), true, [
+        { label: missing ? 'Install' : 'Repair', action: 'notice-install-agility', primary: true },
+        { label: 'Open Runtimes', action: 'notice-open-runtimes' },
+      ])
+      return
+    }
     setNotice(error, true)
   } finally {
     starting = false
@@ -3954,6 +3963,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'notice-open-setup':
       capturingBind = null
       selectTab('Setup', true)
+      break
+    case 'notice-install-agility':
+      await installRuntimeIds(['agility'])
       break
     case 'notice-open-runtimes':
       capturingBind = null
