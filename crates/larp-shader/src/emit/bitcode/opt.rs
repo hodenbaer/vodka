@@ -687,6 +687,7 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -4801,6 +4802,40 @@ impl Module {
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
         }
+    }
+
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` is `br c, b, a`. One
+    /// instruction less where nothing else reads the negation.
+    ///
+    /// It is also the only form measured to hold on AMD's compiler (an RX
+    /// 7800 XT, driver of December 2026): the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the
+    /// facts of its early exit had made a `select c, exit, true` the plain
+    /// negation, and the scene lost its direct sunlight. The two forms compute
+    /// the same for every input, so the host's compiler is what tells them
+    /// apart. From iceboerg00/larp-amd 5414ec2 (amd-4.7).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Simplifies the CFG in place by folding identical-target conditional
@@ -10169,6 +10204,35 @@ mod pr3145_tests {
             then,
             other,
             join,
+        }
+    }
+
+    #[test]
+    fn negated_shadow_branches_keep_both_successors_and_drop_unused_xors() {
+        for negations in 1..=3 {
+            let Diamond { k: Kit { mut m, b, writes, .. }, x, y, c, then, other, .. } = diamond();
+            let yes = m.bool(true);
+            let mut condition = c;
+            for n in 0..negations {
+                condition = if n % 2 == 0 {
+                    m.bin(b, Bin::Xor, condition, yes)
+                } else {
+                    m.bin(b, Bin::Xor, yes, condition)
+                };
+            }
+            m.terminate(b, Term::CondBr(condition, then, other));
+            m.call(then, writes, vec![x, x]);
+            m.call(other, writes, vec![y, y]);
+            m.optimise(DEAD);
+            assert_eq!(body(&m, b), 3 + negations);
+            m.optimise(FOLD | DEAD);
+            let Some(Term::CondBr(test, t, f)) = m.term(b) else { panic!("missing condition") };
+            assert_eq!(test, c);
+            let (on_true, on_false) = if negations % 2 == 0 { (x, y) } else { (y, x) };
+            assert_eq!(stores(&m, t), [[on_true, on_true]]);
+            assert_eq!(stores(&m, f), [[on_false, on_false]]);
+            assert_eq!(body(&m, b), 3, "the two reads and their comparison");
+            m.write();
         }
     }
 
