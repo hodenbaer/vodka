@@ -1300,9 +1300,10 @@ pub(crate) fn log_removal_context() {
     }
 }
 
-/// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// CPU-side elapsed microseconds since the last short sample, first
+/// preparing submissions (title memory copies, texture detiling), then
+/// submitting synchronously or waiting for completion. GPU timestamps
+/// are collected separately by `crate::cardzones`.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -4925,6 +4926,21 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+/// The same owner and address for both indices, on submit and after landing.
+fn flight_writes<'a>(
+    back: &'a [Declared],
+    backs: &'a [(usize, usize)],
+    closed: &'a [Closed],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    back.iter()
+        .flat_map(|(shadow, ranges)| {
+            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+            ranges.iter().map(move |&(a, b)| (owner, a, b))
+        })
+        .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(closed_in_line(closed))
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -5514,16 +5530,77 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+/// Planning and dependency checks need an immutable view after releasing
+/// the line lock. Each call still copies the current ranges under that
+/// lock. Only the storage is reused, never a previous view of the line.
+struct WriteSnapshot {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+thread_local! {
+    static WRITE_SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for WriteSnapshot {
+    fn drop(&mut self) {
+        self.written.reuse();
+        self.by_copy.reuse();
+        let _ = WRITE_SCRATCH.try_with(|slot| {
+            slot.set((std::mem::take(&mut self.written), std::mem::take(&mut self.by_copy)));
+        });
+    }
+}
+
+impl Line {
+    fn snapshot(&self) -> WriteSnapshot {
+        // Taking the scratch leaves an empty pair for a nested query.
+        let (mut written, mut by_copy) = WRITE_SCRATCH.take();
+        written.extend_from_slice(&self.written);
+        by_copy.extend_from_slice(&self.by_copy);
+        WriteSnapshot { written, by_copy }
+    }
+
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    /// Take everything before the first unfinished flight, including writes and
+    /// signals behind completed flights. Neither queue can pass the other.
+    /// If the front is blocked, return the fence to wait for without taking anything.
+    fn take_ready(&mut self, completed: [u64; 2], items: &mut Vec<Late>) -> Result<(), (usize, u64)> {
+        debug_assert!(!self.line.is_empty() && items.is_empty() && self.in_hand.is_empty());
+        let fences = self.line.iter().map(|l| match l {
+            Late::Run(flight) => Some((flight.queue, flight.fence)),
+            _ => None,
+        });
+        let ready = landable(fences, completed)?;
+        self.settling = true;
+        if ready == self.line.len() {
+            // Give the producers the relay's empty buffer instead of copying every flight.
+            std::mem::swap(&mut self.line, items);
+        } else {
+            items.extend(self.line.drain(..ready));
+        }
+        self.in_hand.extend(items.iter().filter_map(|item| match item {
+            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+            _ => None,
+        }));
+        Ok(())
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -5615,16 +5692,13 @@ impl ReadSettle {
 
     fn begin(runs: &[&HostList]) -> Self {
         READ_SETTLES[1].fetch_add(Self::flying(), Ordering::Relaxed);
-        let (written, by_copy) = {
-            let line = line();
-            (line.written.clone(), line.by_copy.clone())
-        };
+        let snapshot = line().snapshot();
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&snapshot.written, &snapshot.by_copy, std::iter::once(step)).is_some() {
                     before = Some(total);
-                    read_first(step, &written, &by_copy);
+                    read_first(step, &snapshot.written, &snapshot.by_copy);
                 }
                 total += 1;
             }
@@ -5689,23 +5763,12 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
     min >= max || to <= min || from >= max
 }
 
-/// The line's `written` and `by_copy` are these now.
+/// The line's `written` and `by_copy` are these now. The sorted union
+/// covers every owner, so the two endpoints give the complete bounds.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+    let min = written.first().map_or(usize::MAX, |r| r.0);
+    let max = written.last().map_or(0, |r| r.1);
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    let mut min = usize::MAX;
-    let mut max = 0usize;
-    for &(a, b) in written {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
-    for &(_, a, b) in by_copy {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
     let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
     IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
@@ -5920,8 +5983,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5965,14 +6028,14 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
-    CARD_COPIES.with(|c| c.borrow_mut().clear());
+    PLANNED.with(|p| p.borrow_mut().reuse());
+    CARD_COPIES.with(|c| c.borrow_mut().reuse());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (snapshot, owners) = {
         let line = line();
         if line.written.is_empty() {
             return;
@@ -5989,13 +6052,14 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.snapshot(), owners)
     };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
+    let WriteSnapshot { written, by_copy } = &snapshot;
+    let any_written = |from: usize, to: usize| touches(written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
+    // writes. An unrestricted write forces a settle instead of a plan.
     struct Item {
         list: usize,
         step_idx: usize,
@@ -6027,7 +6091,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                // Nothing has been published and the previous plan is
+                // already clear. Skip the remaining steps and write index.
+                Step::Run(_) => return,
                 Step::Host(_) => continue,
             });
         }
@@ -6043,15 +6109,7 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
-    if fill_late() {
-        let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
-        FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
-    }
+    let mut met = 0u64;
     let one_owner = |from: usize, to: usize| -> Option<usize> {
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
         let first = owners.next()?;
@@ -6062,7 +6120,9 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    // Reuse the cleared table without holding a thread-local borrow while
+    // looking up shadows. Publish it only after every step has been planned.
+    let mut plan = PLANNED.with(|p| p.take());
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -6082,6 +6142,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 if !any_written(src, src + len) {
                     continue;
                 }
+                met += 1;
                 if let Some(owner) = one_owner(src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
@@ -6104,7 +6165,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     continue;
                 }
                 let why: Result<Planned, &str> = (|| {
-                    if touches(&written, dst, dst + len) {
+                    if touches(written, dst, dst + len) {
                         return Err("flights write its destination");
                     }
                     let source = crate::shadow::find(src as u64, len as u64).ok_or("no host copy of its source")?;
@@ -6178,7 +6239,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_copy(runs[t.list], dst, src, len, &by_copy, why.as_ref().err().copied());
+                say_blocked_copy(runs[t.list], dst, src, len, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6194,7 +6255,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !touches_other(written, by_copy, mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6233,7 +6294,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Refresh(pieces))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_refresh(&copy, from, to, &by_copy, why.as_ref().err().copied());
+                say_blocked_refresh(&copy, from, to, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6245,6 +6306,9 @@ fn plan_card_order(runs: &[&HostList]) {
             }
             _ => {}
         }
+    }
+    if met != 0 {
+        FILL_LATE[3].fetch_add(met, Ordering::Relaxed);
     }
     PLANNED.with(|p| *p.borrow_mut() = plan);
 }
@@ -6271,14 +6335,15 @@ fn recheck_plan() -> bool {
     PLANNED.with(|p| {
         let mut p = p.borrow_mut();
         let before = p.len();
-        let mut waits = Vec::new();
-        p.retain(|at, planned| match planned {
+        let mut converted = 0;
+        p.retain(|_, planned| match planned {
             Planned::Copy(source, _, src, len, _) => !stale(source, *src, *len, 0),
             &mut Planned::Fill(ref shadow, _, _, _, list, from, to) => {
                 if stale(shadow, from, to - from, 2) {
-                    // On the CPU after all, once its flights have landed.
-                    waits.push((*at, Planned::Wait(list, from, to)));
-                    return false;
+                    // Same step and lookup key. Keep it as a per-list wait
+                    // without removing and reinserting it after the scan.
+                    *planned = Planned::Wait(list, from, to);
+                    converted += 1;
                 }
                 true
             }
@@ -6287,9 +6352,8 @@ fn recheck_plan() -> bool {
             Planned::Refresh(pieces) => !pieces.iter().fold(false, |any, (w, a, b)| stale(w, *a, b - a, 1) || any),
             Planned::Wait(..) => true,
         });
-        let dropped = before - p.len();
+        let dropped = before - p.len() + converted;
         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
-        p.extend(waits);
         before > p.len()
     })
 }
@@ -6425,6 +6489,26 @@ fn join_copy_ranges(
     ranges.truncate(kept);
 }
 
+/// Feed both retained indices directly. They are already joined on entry.
+/// Do not re-sort an existing prefix for a submission with no new writes.
+fn join_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    writes: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    let before = written.len();
+    for (owner, a, b) in writes {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if written.len() != before {
+        join_ranges(written, []);
+        join_copy_ranges(by_copy, []);
+    }
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -6442,14 +6526,14 @@ fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    let (written, by_copy) = {
+    let snapshot = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
-        (line.written.clone(), line.by_copy.clone())
+        line.snapshot()
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by(&snapshot.written, &snapshot.by_copy, runs, true)
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -6932,41 +7016,20 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
-            loop {
-                if line.line.is_empty() {
-                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                // Under the line lock, read only through the first blocked
-                // flight against one completion sample per queue.
-                let fences = line.line.iter().map(|l| match l {
-                    Late::Run(flight) => Some((flight.queue, flight.fence)),
-                    _ => None,
-                });
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = match landable(fences, completed) {
-                    Ok(n) => n,
-                    Err(wait) => break Err(wait),
-                };
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+            while line.line.is_empty() {
+                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            // SAFETY: plain queries.
+            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            line.take_ready(completed, &mut items)
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -10063,7 +10126,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10126,7 +10189,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10174,26 +10237,12 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
-                }
-            }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            let pending = items.iter().filter_map(|item| {
+                let Late::Run(flight) = item else { return None };
+                *lists += flight.order.len().max(1);
+                Some(flight)
+            });
+            join_writes(written, by_copy, pending.flat_map(|f| flight_writes(&f.back, &f.backs, &f.closed)));
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10782,25 +10831,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push(Late::Run(Flight {
@@ -10865,25 +10896,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push(Late::Run(Flight {
@@ -10973,7 +10986,7 @@ impl Host {
         if late {
             plan_card_order(runs);
         } else {
-            PLANNED.with(|p| p.borrow_mut().clear());
+            PLANNED.with(|p| p.borrow_mut().reuse());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
@@ -11212,16 +11225,13 @@ impl Host {
         ends.clear();
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
-            if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
-                return None;
-            }
             let mut waits = FastMap::<usize, Vec<_>>::default();
             for plan in planned.values() {
                 if let &Planned::Wait(list, a, b) = plan {
                     waits.entry(list).or_default().push((a, b));
                 }
             }
-            Some(waits)
+            (!waits.is_empty()).then_some(waits)
         });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -14173,7 +14183,7 @@ impl Batch {
             bytes.fetch_add(copied as u64, Ordering::Relaxed);
             us
         };
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { ref shadow, ref from, ref to, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -14194,17 +14204,21 @@ impl Batch {
             crate::copystat::range(*from, to - from, _us, 0);
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let bounds = (!gathered.exact_members.is_empty()).then(|| {
+                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
+                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+                (low, high)
+            });
             let started = timer();
-            let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
+            let (ranges, copied, busy) = shadow.take_exact(gathered.exact);
             let _us = record(started, copied);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, _us);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
-            if !gathered.exact_members.is_empty() {
-                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
-                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+            if let Some((low, high)) = bounds {
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
         }
@@ -15104,13 +15118,62 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+/// Short samples drive the caption. Counters drained only at a report
+/// cover every short sample since the last one, including the first
+/// present, for which there is no preceding interval.
+#[derive(Default)]
+struct MeterFrames {
+    sample: u32,
+    report: u64,
+}
+
+impl MeterFrames {
+    fn end_sample(&mut self) -> f64 {
+        let frames = std::mem::take(&mut self.sample);
+        self.report += u64::from(frames);
+        f64::from(frames)
+    }
+
+    fn end_report(&mut self) -> f64 {
+        std::mem::take(&mut self.report) as f64
+    }
+}
+
+/// Title presents only. A generated frame does not add a measured interval.
+fn present_window(intervals: &[u32]) -> (u64, f64) {
+    let us = intervals.iter().map(|&us| u64::from(us)).sum::<u64>();
+    let hz = if us == 0 { 0.0 } else { intervals.len() as f64 * 1e6 / us as f64 };
+    (us, hz)
+}
+
+#[test]
+fn report_frames_include_every_short_sample_and_restart_at_each_report() {
+    let mut frames = MeterFrames::default();
+    for n in [26, 22, 24, 21, 27] {
+        frames.sample += n;
+        assert_eq!(frames.end_sample(), f64::from(n));
+    }
+    // The first window has 120 presents but only 119 intervals.
+    assert_eq!(frames.end_report(), 120.0);
+    frames.sample += 13;
+    assert_eq!(frames.end_sample(), 13.0);
+    assert_eq!(frames.end_report(), 13.0);
+}
+
+#[test]
+fn present_window_uses_total_elapsed_microseconds_and_counts_intervals() {
+    assert_eq!(present_window(&[10_000, 30_000]), (40_000, 50.0));
+    assert_eq!(present_window(&[0, 0]), (0, 0.0));
+    let (us, hz) = present_window(&[u32::MAX, 1]);
+    assert_eq!(us, 1u64 << 32);
+    assert_eq!(hz, 2e6 / 4_294_967_296.0);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
-    frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    frames: MeterFrames,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -15130,9 +15193,7 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
-            frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            frames: MeterFrames::default(),
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
@@ -15159,10 +15220,11 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let (total_us, window_hz) = present_window(&times);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 total interval {total_us} us, base rate over this window {window_hz:.2} Hz",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15172,7 +15234,6 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
-                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
         times.clear();
@@ -15238,11 +15299,7 @@ impl Meter {
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.frames.sample += 1;
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
@@ -15252,13 +15309,12 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let frames = self.frames.end_sample();
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
+        (self.since, self.drawn) = (std::time::Instant::now(), drawn);
+        let [cpu, submit_wait_ms] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
@@ -15427,8 +15483,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Only counters drained inside this block use the report's
+            // denominator. Values sampled above still cover one second.
+            let report_frames = self.frames.end_report();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(report_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15441,9 +15500,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -15477,11 +15536,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
+            crate::made::log(report_frames);
+            crate::allocators::log(report_frames);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -15530,9 +15589,11 @@ impl Meter {
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; \
+                 {submit_wait_ms:.1} ms CPU time submitting and waiting for GPU work; {back_ms:.1} ms copying back \
+                 {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline \
+                 ({making} being made), {indirect:.0} indirect executions (sample {frames:.0} frames over {sample_ms:.0} ms)",
+                sample_ms = elapsed.as_secs_f64() * 1e3,
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -15541,7 +15602,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(report_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -17789,6 +17850,119 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
             GroupAction::SignalEmpty
         }
     })
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::queue::Written;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn snapshots_keep_nested_queries_independent_and_recycle_only_bounded_storage() {
+        WRITE_SCRATCH.set((Vec::new(), Vec::new()));
+        let mut line = Line::new();
+        line.written.push((10, 20));
+        line.by_copy.push((3, 10, 20));
+        let outer = line.snapshot();
+        let buffers = (outer.written.as_ptr(), outer.by_copy.as_ptr());
+        line.written.clear();
+        line.by_copy.clear();
+        let nested = line.snapshot();
+        assert!(nested.written.is_empty() && nested.by_copy.is_empty());
+        drop(nested);
+        assert_eq!(outer.written, [(10, 20)]);
+        assert_eq!(outer.by_copy, [(3, 10, 20)]);
+        drop(outer);
+        let mut next = line.snapshot();
+        assert!(next.written.is_empty() && next.by_copy.is_empty());
+        assert_eq!((next.written.as_ptr(), next.by_copy.as_ptr()), buffers);
+        next.written.reserve(KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1);
+        drop(next);
+        assert_eq!(line.snapshot().written.capacity(), 0);
+    }
+
+    #[test]
+    fn write_union_includes_every_owner_on_append_and_rebuild() {
+        let writes = [(4, 20, 40), (1, 10, 25), (1, 25, 30), (4, 39, 60), (0, 7, 7), (0, 5, 2)];
+        let mut written = Vec::with_capacity(16);
+        let mut by_copy = Vec::with_capacity(16);
+        let storage = (written.as_ptr(), by_copy.as_ptr());
+        for batch in writes.chunks(2) {
+            join_writes(&mut written, &mut by_copy, batch.iter().copied());
+        }
+        join_writes(&mut written, &mut by_copy, flight_writes(&[], &[(80, 90)], &[]));
+        assert_eq!(written, [(10, 60), (80, 90)]);
+        assert_eq!(by_copy, [(0, 80, 90), (1, 10, 30), (4, 20, 60)]);
+        written.clear();
+        by_copy.clear();
+        join_writes(&mut written, &mut by_copy, writes);
+        assert_eq!(written, [(10, 60)]);
+        assert_eq!(by_copy, [(1, 10, 30), (4, 20, 60)]);
+        assert_eq!(storage, (written.as_ptr(), by_copy.as_ptr()));
+    }
+
+    fn run(queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
+            number: fence,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        })
+    }
+
+    #[test]
+    fn relay_stops_at_the_first_unfinished_flight_across_queues() {
+        let mut line = Line::new();
+        let mut batch = Vec::new();
+        line.line = vec![
+            run(GRAPHICS, 5),
+            Late::Write(16, Written::Value(1), 4, 5),
+            run(COMPUTE, 9),
+            Late::Write(32, Written::Value(2), 8, 9),
+            run(GRAPHICS, 6),
+        ];
+        line.take_ready([6, 8], &mut batch).unwrap();
+        assert!(matches!(&batch[..], [Late::Run(f), Late::Write(16, ..)] if f.fence == 5));
+        assert!(line.settling);
+        assert!(matches!(&line.in_hand[..], [(16, Written::Value(1), 4)]));
+
+        batch.clear();
+        line.in_hand.clear();
+        line.settling = false;
+        assert_eq!(line.take_ready([6, 8], &mut batch), Err((COMPUTE, 9)));
+        assert!(!line.settling && batch.is_empty() && line.in_hand.is_empty());
+        assert_eq!(line.line.len(), 3);
+
+        line.take_ready([6, 9], &mut batch).unwrap();
+        assert!(matches!(
+            &batch[..],
+            [Late::Run(a), Late::Write(32, ..), Late::Run(b)] if a.queue == COMPUTE && b.queue == GRAPHICS
+        ));
+        assert!(matches!(&line.in_hand[..], [(32, Written::Value(2), 8)]));
+        assert!(line.line.is_empty());
+    }
+
+    #[test]
+    fn relay_takes_trailing_writes_without_copying_the_whole_buffer() {
+        let mut line = Line::new();
+        line.line.push(Late::Write(64, Written::GpuTimestamp, 8, 0));
+        let mut batch = Vec::with_capacity(4);
+        let (queued, spare) = (line.line.as_ptr(), batch.as_ptr());
+        line.take_ready([0, 0], &mut batch).unwrap();
+        assert_eq!(batch.as_ptr(), queued);
+        assert_eq!(line.line.as_ptr(), spare);
+        assert!(line.line.is_empty());
+        assert!(matches!(&line.in_hand[..], [(64, Written::GpuTimestamp, 8)]));
+    }
 }
 
 #[cfg(test)]
