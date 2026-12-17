@@ -150,15 +150,15 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        return if wanted != Mode::Off as u8 {
+    let (wanted, paused) = effective_now();
+    if paused {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
         };
     }
-    if let Some(message) = mode_status(wanted, dlss_mode(wanted), GIVEN.load(Relaxed), ACTIVE.load(Relaxed)) {
+    if let Some(message) = mode_status(WANTED.load(Relaxed), wanted, GIVEN.load(Relaxed), ACTIVE.load(Relaxed)) {
         return message.to_owned();
     }
     match API.get() {
@@ -191,29 +191,13 @@ enum Backend {
 ///   mismatched DXGI present counts (#224).
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
-fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        if wanted != Mode::Off as u8 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::info!(
-                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
-                );
-            }
-        }
-        return Mode::Off as u8;
-    }
-    dlss_mode(wanted)
-}
-
-// Share the effective mode between the driver and the settings menu.
-// Only Off needs to check whether DLSS-G requires Reflex.
-fn dlss_mode(wanted: u8) -> u8 {
-    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
-        Mode::On as u8
+fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) {
+    if reserved && !force {
+        (Mode::Off as u8, true)
+    } else if wanted == Mode::Off as u8 && dlss {
+        (Mode::On as u8, false)
     } else {
-        wanted
+        (wanted, false)
     }
 }
 
@@ -228,6 +212,16 @@ fn mode_status(wanted: u8, effective: u8, given: u8, active: bool) -> Option<&'s
     } else {
         "DLSS frame generation requires Reflex, but the driver refused it."
     })
+}
+
+fn effective_now() -> (u8, bool) {
+    let wanted = WANTED.load(Relaxed);
+    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(),
+        wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted())
+}
+
+fn wanted_now() -> u8 {
+    effective_now().0
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -363,7 +357,7 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("Reflex requires an NVIDIA adapter".to_owned());
     }
     let query = interface()?;
@@ -582,7 +576,20 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, NONE, mode_status};
+    use super::*;
+
+    #[test]
+    fn fallback_applies_latest_request_and_keeps_streamline_promotion() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(effective(wanted, true, false, false), (Mode::Off as u8, true));
+            assert_eq!(effective(wanted, true, true, false), (wanted, false));
+            for force in [false, true] {
+                assert_eq!(effective(wanted, false, force, false), (wanted, false));
+                assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
+            }
+        }
+    }
 
     #[test]
     fn dlss_reflex_override_stops_reporting_a_pending_change_after_submission() {
