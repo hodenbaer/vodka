@@ -295,6 +295,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -346,8 +348,7 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    describe_calls(&calls, 0)
+    stall_snapshot(&CALLS)
 }
 
 /// The progress thread must not wait on a worker or format under its lock.
@@ -648,6 +649,29 @@ impl Blob {
             Self::File(bytes) | Self::Legacy(bytes) => &bytes[HEADER..],
         }
     }
+
+    /// Only a blob read from a file counts as a disk load.
+    fn source(&self) -> BlobSource {
+        match self {
+            Self::Queued(_) => BlobSource::Queued,
+            Self::File(_) | Self::Legacy(_) => BlobSource::Disk,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
+}
+
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// What [`read`] found for a pipeline.
@@ -867,6 +891,7 @@ pub(super) fn pipeline(
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
             let payload = blob.payload();
+            let source = blob.source();
             let created = Instant::now();
             let made = blob.load(
                 |bytes| {
@@ -879,7 +904,7 @@ pub(super) fn pipeline(
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1603,6 +1628,37 @@ mod tests {
             std::fs::remove_dir(path.parent().unwrap().parent().unwrap())?;
         }
         std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(Blob::Queued(_))));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
     }
 
     #[test]
